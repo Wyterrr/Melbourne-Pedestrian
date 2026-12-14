@@ -5,6 +5,7 @@ import * as maplibregl from "maplibre-gl";
 import {
   Activity,
   Compass,
+  Loader2,
   Pause,
   Play,
   Radio,
@@ -12,10 +13,13 @@ import {
   TrendingUp,
   X,
 } from "lucide-react";
-import { getMockPedestrianData } from "@/data/mock-pedestrians";
 import { createCartoonBuildingsLayer } from "@/lib/cartoon-buildings-layer";
 import { MELBOURNE_CBD_VIEW, MONOCHROME_3D_STYLE } from "@/lib/map-style";
-import type { PeriodMode, SensorTraffic } from "@/types/pedestrian";
+import type {
+  PedestrianMapResponse,
+  PeriodMode,
+  SensorTraffic,
+} from "@/types/pedestrian";
 
 const PERIOD_OPTIONS: { id: PeriodMode; label: string }[] = [
   { id: "weekday", label: "Semaine" },
@@ -71,15 +75,70 @@ function toGeoJson(
 export default function MelbournePedestrianMap() {
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<maplibregl.Map | null>(null);
+  const buildingsLayerRef = useRef<ReturnType<
+    typeof createCartoonBuildingsLayer
+  > | null>(null);
   const calloutMarkersRef = useRef<maplibregl.Marker[]>([]);
 
   const [hour, setHour] = useState<number>(14);
   const [period, setPeriod] = useState<PeriodMode>("friday");
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
+
+  const [data, setData] = useState<PedestrianMapResponse | null>(null);
+  const [loading, setLoading] = useState<boolean>(true);
+  const [error, setError] = useState<string | null>(null);
   const [selectedSensorId, setSelectedSensorId] = useState<number | null>(null);
   const [mapReady, setMapReady] = useState<boolean>(false);
+  const [initialMapIdle, setInitialMapIdle] = useState<boolean>(false);
+  const [initialDataLoaded, setInitialDataLoaded] = useState<boolean>(false);
+  const [safetyTimeoutElapsed, setSafetyTimeoutElapsed] =
+    useState<boolean>(false);
 
-  const data = useMemo(() => getMockPedestrianData(hour, period), [hour, period]);
+  useEffect(() => {
+    const t = setTimeout(() => setSafetyTimeoutElapsed(true), 4500);
+    return () => clearTimeout(t);
+  }, []);
+
+  const showInitialOverlay =
+    !safetyTimeoutElapsed && !(initialMapIdle && initialDataLoaded);
+
+  // Fetch pedestrian data from PostgreSQL via Next.js API route
+  useEffect(() => {
+    const controller = new AbortController();
+    const timer = setTimeout(async () => {
+      setLoading(true);
+      setError(null);
+      try {
+        const res = await fetch(
+          `/api/pedestrians?hour=${hour}&period=${period}`,
+          { signal: controller.signal }
+        );
+        if (!res.ok) {
+          const payload = await res.json().catch(() => ({}));
+          throw new Error(payload.error || `Erreur API (${res.status})`);
+        }
+        const json = (await res.json()) as PedestrianMapResponse;
+        setData(json);
+      } catch (err) {
+        if ((err as Error).name === "AbortError") return;
+        setError(
+          err instanceof Error
+            ? err.message
+            : "Impossible de charger les données"
+        );
+      } finally {
+        if (!controller.signal.aborted) {
+          setLoading(false);
+          setInitialDataLoaded(true);
+        }
+      }
+    }, 100);
+
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [hour, period]);
 
   // Auto-play through 24h when play mode is active
   useEffect(() => {
@@ -103,7 +162,7 @@ export default function MelbournePedestrianMap() {
       zoom: MELBOURNE_CBD_VIEW.zoom,
       pitch: MELBOURNE_CBD_VIEW.pitch,
       bearing: MELBOURNE_CBD_VIEW.bearing,
-      maxPitch: 68,
+      maxPitch: 60,
       minZoom: 12.5,
       maxZoom: 18.5,
     });
@@ -117,6 +176,7 @@ export default function MelbournePedestrianMap() {
 
     map.on("load", () => {
       const buildingsLayer = createCartoonBuildingsLayer();
+      buildingsLayerRef.current = buildingsLayer;
       map.addLayer(buildingsLayer);
 
       const scheduleSync = () => {
@@ -133,6 +193,7 @@ export default function MelbournePedestrianMap() {
       });
       map.on("moveend", () => buildingsLayer.syncBuildings(map));
       map.on("idle", () => buildingsLayer.syncBuildings(map));
+      map.once("idle", () => setInitialMapIdle(true));
 
       map.addSource("pedestrian-sensors", {
         type: "geojson",
@@ -246,10 +307,17 @@ export default function MelbournePedestrianMap() {
     };
   }, []);
 
-  // Update GeoJSON source & top callout markers whenever data or selection changes
+  // Update GeoJSON source, 1km 3D sensor filter & top callout markers whenever data or selection changes
   useEffect(() => {
     const map = mapRef.current;
-    if (!map || !mapReady) return;
+    if (!map || !mapReady || !data) return;
+
+    if (buildingsLayerRef.current) {
+      buildingsLayerRef.current.setSensorPoints(
+        data.sensors.map((s) => ({ lat: s.lat, lon: s.lon }))
+      );
+      buildingsLayerRef.current.syncBuildings(map);
+    }
 
     const source = map.getSource(
       "pedestrian-sensors"
@@ -320,7 +388,7 @@ export default function MelbournePedestrianMap() {
   }, [data, mapReady, selectedSensorId]);
 
   const selectedSensor = useMemo(() => {
-    if (selectedSensorId === null) return null;
+    if (!data || selectedSensorId === null) return null;
     return (
       data.sensors.find((s) => s.location_id === selectedSensorId) ?? null
     );
@@ -359,12 +427,15 @@ export default function MelbournePedestrianMap() {
         <div className="mt-2.5 flex flex-wrap items-center gap-2 border-t border-zinc-200 pt-2 text-[11px] text-zinc-700">
           <span className="inline-flex items-center gap-1.5 rounded-md bg-zinc-100 px-2 py-0.5 font-mono font-semibold text-zinc-900">
             <Activity className="h-3 w-3" />
-            {formatNumber(data.totalCount)} piétons/h
+            {data ? `${formatNumber(data.totalCount)} piétons/h` : "Chargement…"}
           </span>
           <span className="inline-flex items-center gap-1.5 rounded-md bg-zinc-100 px-2 py-0.5 font-mono text-zinc-700">
             <Radio className="h-3 w-3" />
-            {data.activeSensors} capteurs actifs
+            {data ? `${data.activeSensors} capteurs actifs` : "—"}
           </span>
+          {loading && (
+            <Loader2 className="h-3.5 w-3.5 animate-spin text-zinc-500" />
+          )}
         </div>
       </header>
 
@@ -557,6 +628,34 @@ export default function MelbournePedestrianMap() {
           <Compass className="h-3.5 w-3.5" />
           <span>Vue CBD 3D</span>
         </button>
+      </div>
+
+      {error && (
+        <div className="pointer-events-auto absolute bottom-16 left-1/2 z-20 -translate-x-1/2 rounded-lg border-2 border-red-300 bg-white/95 px-3.5 py-2 text-xs font-medium text-red-700 shadow-md">
+          {error}
+        </div>
+      )}
+
+      {/* Subtle initial loading overlay until first 3D + DB render */}
+      <div
+        aria-hidden={!showInitialOverlay}
+        className={`absolute inset-0 z-30 flex items-center justify-center bg-[#f3f1eb]/95 backdrop-blur-sm transition-opacity duration-500 ${
+          showInitialOverlay
+            ? "opacity-100 pointer-events-auto"
+            : "opacity-0 pointer-events-none"
+        }`}
+      >
+        <div className="flex flex-col items-center gap-3 rounded-2xl border-2 border-zinc-900/85 bg-white px-6 py-5 shadow-[0_12px_32px_rgba(0,0,0,0.08)]">
+          <Loader2 className="h-6 w-6 animate-spin text-zinc-900" />
+          <div className="text-center">
+            <p className="text-xs font-bold tracking-wider text-zinc-900 uppercase">
+              Melbourne — Maquette 3D
+            </p>
+            <p className="mt-0.5 text-xs text-zinc-500">
+              Chargement des bâtiments 3D et des capteurs…
+            </p>
+          </div>
+        </div>
       </div>
     </div>
   );

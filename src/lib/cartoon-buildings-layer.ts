@@ -4,7 +4,17 @@ import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js
 import { MELBOURNE_CBD_VIEW } from "@/lib/map-style";
 
 const MIN_3D_ZOOM = 14.1;
-const MAX_TREES = 550;
+const MAX_BUILDINGS = 950;
+const MAX_TREES = 400;
+const SENSOR_RADIUS_METERS = 1000;
+const SENSOR_RADIUS_SQ = SENSOR_RADIUS_METERS * SENSOR_RADIUS_METERS;
+const METERS_PER_DEG_LAT = 111_320;
+const METERS_PER_DEG_LON = 111_320 * 0.79; // cos(-37.81 deg) for Melbourne
+
+export interface SensorPoint {
+  lat: number;
+  lon: number;
+}
 
 // Deterministic pseudo-random helper in [0, 1)
 function hash01(seed: number): number {
@@ -30,6 +40,7 @@ function pointInRing(lon: number, lat: number, ring: number[][]): boolean {
 
 export function createCartoonBuildingsLayer(): maplibregl.CustomLayerInterface & {
   syncBuildings: (map: maplibregl.Map) => void;
+  setSensorPoints: (points: SensorPoint[]) => void;
 } {
   let renderer: THREE.WebGLRenderer | null = null;
   const camera = new THREE.Camera();
@@ -105,6 +116,19 @@ export function createCartoonBuildingsLayer(): maplibregl.CustomLayerInterface &
 
   let is3DVisible = true;
   let lastViewSignature = "";
+  let sensorPoints: SensorPoint[] = [];
+
+  function isWithinSensorRadius(lon: number, lat: number): boolean {
+    if (sensorPoints.length === 0) return true;
+    for (const s of sensorPoints) {
+      const dLat = (lat - s.lat) * METERS_PER_DEG_LAT;
+      const dLon = (lon - s.lon) * METERS_PER_DEG_LON;
+      if (dLat * dLat + dLon * dLon <= SENSOR_RADIUS_SQ) {
+        return true;
+      }
+    }
+    return false;
+  }
 
   function lngLatToMeters(lon: number, lat: number): [number, number] {
     const mc = maplibregl.MercatorCoordinate.fromLngLat([lon, lat], 0);
@@ -311,22 +335,69 @@ export function createCartoonBuildingsLayer(): maplibregl.CustomLayerInterface &
     }
     is3DVisible = true;
 
-    // Query ONLY buildings inside the exact pitched 3D camera frustum
-    const features = map.queryRenderedFeatures({ layers: ["building-query"] });
+    // Query buildings inside the visible frustum, skipping the far horizon strip on grazing angles
+    const canvas = map.getCanvas();
+    const w = canvas.clientWidth || canvas.width;
+    const h = canvas.clientHeight || canvas.height;
+    const horizonTop = map.getPitch() > 45 ? Math.round(h * 0.14) : 0;
+
+    const features = map.queryRenderedFeatures(
+      [
+        [0, horizonTop],
+        [w, h],
+      ],
+      { layers: ["building-query"] }
+    );
+
     const center = map.getCenter();
     const sig = `${features.length}_${center.lng.toFixed(4)}_${center.lat.toFixed(
       4
-    )}_${zoom.toFixed(2)}_${Math.round(map.getBearing())}`;
+    )}_${zoom.toFixed(2)}_${Math.round(map.getBearing())}_${Math.round(
+      map.getPitch()
+    )}`;
     if (sig === lastViewSignature && mergedBuildingMesh) {
       return;
     }
     lastViewSignature = sig;
 
+    // Prioritize closest buildings to camera center & enforce view-distance cutoff
+    const maxRadiusDeg = Math.max(0.0045, 0.011 * Math.pow(2, 15.5 - zoom));
+    const maxDistSq = maxRadiusDeg * maxRadiusDeg;
+
+    const candidates: {
+      feature: maplibregl.MapGeoJSONFeature;
+      distSq: number;
+    }[] = [];
+
+    for (const f of features) {
+      const geom = f.geometry;
+      let firstCoord: number[] | undefined;
+      if (geom.type === "Polygon") {
+        firstCoord = geom.coordinates[0]?.[0];
+      } else if (geom.type === "MultiPolygon") {
+        firstCoord = geom.coordinates[0]?.[0]?.[0];
+      }
+      if (!firstCoord) continue;
+
+      const dLon = firstCoord[0] - center.lng;
+      const dLat = firstCoord[1] - center.lat;
+      const distSq = dLon * dLon + dLat * dLat;
+      if (
+        distSq <= maxDistSq &&
+        isWithinSensorRadius(firstCoord[0], firstCoord[1])
+      ) {
+        candidates.push({ feature: f, distSq });
+      }
+    }
+
+    candidates.sort((a, b) => a.distSq - b.distSq);
+    const limited = candidates.slice(0, MAX_BUILDINGS);
+
     const seenKeys = new Set<string>();
     const buildingGeos: THREE.BufferGeometry[] = [];
     const edgeGeos: THREE.BufferGeometry[] = [];
 
-    for (const f of features) {
+    for (const { feature: f } of limited) {
       const props = f.properties as Record<string, unknown> | undefined;
       const rawHeight = Number(props?.render_height ?? 12);
       const rawBase = Number(props?.render_min_height ?? 0);
@@ -391,11 +462,17 @@ export function createCartoonBuildingsLayer(): maplibregl.CustomLayerInterface &
     map.triggerRepaint();
   }
 
+  function setSensorPoints(points: SensorPoint[]) {
+    sensorPoints = points;
+    lastViewSignature = "";
+  }
+
   return {
     id: "cartoon-3d-buildings",
     type: "custom",
     renderingMode: "3d",
     syncBuildings,
+    setSensorPoints,
 
     onAdd(map, gl) {
       renderer = new THREE.WebGLRenderer({
