@@ -17,6 +17,8 @@ L'objectif est de construire une interface d'analyse interactive permettant d'é
 - **Framework** : [Next.js 16](https://nextjs.org/) (App Router, `src/`)
 - **UI & Langage** : React 19, TypeScript
 - **Styles** : Tailwind CSS v4
+- **Base de données** : PostgreSQL 17 (`postgres:17-alpine`)
+- **Conteneurisation** : Docker & Docker Compose
 - **Qualité de code** : ESLint (`eslint-config-next`)
 - **Runtime & Gestionnaire de paquets** : Node.js (LTS / >= 20) & `npm`
 
@@ -97,13 +99,7 @@ git clone https://github.com/Wyterrr/Melbourne-Pedestrian.git
 cd Melbourne-Pedestrian
 ```
 
-### 2. Installer les dépendances
-
-```bash
-npm install
-```
-
-### 3. Configurer les variables d'environnement
+### 2. Configurer les variables d'environnement
 
 Copiez le fichier modèle et renseignez votre clé API locale :
 
@@ -116,21 +112,86 @@ Contenu attendu dans `.env.local` :
 ```env
 MELBOURNE_API_BASE_URL=https://data.melbourne.vic.gov.au
 MELBOURNE_API_KEY=votre_cle_api_melbourne
+
+POSTGRES_USER=melbourne
+POSTGRES_PASSWORD=melbourne
+POSTGRES_DB=melbourne_pedestrian
+POSTGRES_PORT=5432
+DATABASE_URL=postgresql://melbourne:melbourne@localhost:5432/melbourne_pedestrian
 ```
 
 > **Important :** Le fichier `.env.local` est ignoré par Git (`.gitignore`). **Ne commitez jamais** votre clé API sur le dépôt.
 
-### 4. Lancer le serveur de développement
+### 3. Lancer avec Docker Compose (recommandé en équipe)
+
+Démarrez simultanément la base de données PostgreSQL 17 et l'application Next.js :
 
 ```bash
+docker compose up --build
+```
+
+- Application Next.js : [http://localhost:3000](http://localhost:3000)
+- Base de données PostgreSQL : `localhost:5432` (dans le conteneur `web`, `DATABASE_URL` pointe automatiquement vers l'hôte `db`)
+
+Commandes Docker utiles :
+
+```bash
+# Lancer uniquement PostgreSQL en arrière-plan (pour développer Next.js en local avec npm run dev)
+docker compose up -d db
+
+# Arrêter les conteneurs (conserve les données PostgreSQL)
+docker compose down
+
+# Arrêter et réinitialiser complètement la base de données (supprime le volume postgres_data)
+docker compose down -v
+
+# Builder l'image de production standalone
+docker build --target runner -t melbourne-pedestrian .
+```
+
+### 4. Alternative : développement local sans conteneur pour Next.js
+
+Si vous préférez exécuter Next.js directement sur votre machine tout en utilisant PostgreSQL via Docker :
+
+```bash
+npm install
+docker compose up -d db
 npm run dev
 ```
 
-Ouvrez ensuite [http://localhost:3000](http://localhost:3000) dans votre navigateur.
+---
+
+## 5. Base de données PostgreSQL
+
+Le schéma initial est automatiquement exécuté au premier démarrage du conteneur `db` via [`db/init/01_schema.sql`](./db/init/01_schema.sql).
+
+### Table `pedestrian_counts`
+
+| Colonne | Type SQL | Notes |
+| :--- | :--- | :--- |
+| `id` | `BIGINT PRIMARY KEY` | Identifiant API (`BIGINT` requis, valeurs > 32 bits ; permet des upserts idempotents) |
+| `location_id` | `INTEGER NOT NULL` | Identifiant du capteur |
+| `sensing_date` | `DATE NOT NULL` | Date de la mesure |
+| `hourday` | `SMALLINT NOT NULL` | Heure (`0` à `23`) |
+| `direction_1` | `INTEGER` | Comptage direction 1 |
+| `direction_2` | `INTEGER` | Comptage direction 2 |
+| `pedestriancount` | `INTEGER NOT NULL` | Total des passages |
+| `sensor_name` | `TEXT` | Nom du capteur |
+| `latitude` | `DOUBLE PRECISION` | Latitude (`location.lat`) |
+| `longitude` | `DOUBLE PRECISION` | Longitude (`location.lon`) |
+| `synced_at` | `TIMESTAMPTZ NOT NULL` | Horodatage de synchronisation (`NOW()` par défaut) |
+
+Index analytiques pré-créés : `(sensing_date, hourday)`, `(location_id, sensing_date)` et `(sensor_name)`.
+
+Se connecter à PostgreSQL avec `psql` :
+
+```bash
+docker compose exec db psql -U melbourne -d melbourne_pedestrian
+```
 
 ---
 
-## 5. Scripts disponibles
+## 6. Scripts disponibles
 
 | Commande | Description |
 | :--- | :--- |
@@ -141,22 +202,28 @@ Ouvrez ensuite [http://localhost:3000](http://localhost:3000) dans votre navigat
 
 ---
 
-## 6. Structure du projet
+## 7. Structure du projet
 
 ```text
 Melbourne-Pedestrian/
+├── db/
+│   └── init/
+│       └── 01_schema.sql   # Schéma initial PostgreSQL (table pedestrian_counts + index)
 ├── public/                 # Ressources statiques (SVG, images)
 ├── src/
 │   └── app/                # Routes, layouts et pages Next.js (App Router)
 │       ├── globals.css     # Styles globaux & configuration Tailwind
 │       ├── layout.tsx      # Layout racine
 │       └── page.tsx        # Page d'accueil
+├── .dockerignore           # Fichiers exclus du contexte de build Docker
 ├── .env.example            # Modèle des variables d'environnement (suivi par Git)
 ├── .env.local              # Variables locales secrètes (ignoré par Git)
 ├── .gitignore              # Fichiers et dossiers exclus de Git
 ├── AGENTS.md               # Instructions Next.js pour assistants IA
+├── Dockerfile              # Image multi-stage Next.js (dev & runner standalone)
+├── docker-compose.yml      # Orchestration Next.js (web) + PostgreSQL 17 (db)
 ├── eslint.config.mjs       # Configuration ESLint
-├── next.config.ts          # Configuration Next.js
+├── next.config.ts          # Configuration Next.js (output: "standalone")
 ├── openapi.json            # Spécification OpenAPI v3 de l'API Explore v2.1
 ├── package.json            # Dépendances et scripts npm
 └── tsconfig.json           # Configuration TypeScript
@@ -164,7 +231,7 @@ Melbourne-Pedestrian/
 
 ---
 
-## 7. Collaboration & Workflow Git
+## 8. Collaboration & Workflow Git
 
 Pour travailler efficacement à deux sans conflits sur `main` :
 
@@ -192,7 +259,7 @@ Pour travailler efficacement à deux sans conflits sur `main` :
 
 ---
 
-## 8. Pistes d'analyses envisagées
+## 9. Pistes d'analyses envisagées
 
 - **Profils horaires et hebdomadaires** : identifier les heures de pointe en semaine vs le week-end.
 - **Tendances historiques (2009 à aujourd'hui)** : observer l'évolution saisonnière et les ruptures (ex. période 2020–2022 vs reprise).
