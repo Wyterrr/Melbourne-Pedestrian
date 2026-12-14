@@ -12,3 +12,4 @@ npm-debug.log*
 *.tsbuildinfo
 README.md
 CONTEXT.md
+data/

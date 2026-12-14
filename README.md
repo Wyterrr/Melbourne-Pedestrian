@@ -159,29 +159,48 @@ docker compose up -d db
 npm run dev
 ```
 
+### 5. Importer l'historique complet (2009–2026)
+
+L'API publique de Melbourne ne sert que les ~2 dernières années de données (~1,63 M d'enregistrements). Pour disposer de l'historique complet depuis mai 2009 (~7,64 M d'enregistrements dédoublonnés + 134 capteurs), exécutez :
+
+```bash
+# 1. Télécharger les archives CSV (2009–2022, 2022–2024, export récent + capteurs) dans data/
+npm run db:download
+
+# 2. Importer et dédoublonner le tout dans PostgreSQL via COPY
+npm run db:import
+```
+
+Les fichiers téléchargés sont stockés dans `data/` (ignoré par Git et Docker).
+
 ---
 
-## 5. Base de données PostgreSQL
+## 6. Base de données PostgreSQL
 
 Le schéma initial est automatiquement exécuté au premier démarrage du conteneur `db` via [`db/init/01_schema.sql`](./db/init/01_schema.sql).
+
+### Table `sensors`
+
+Métadonnées des capteurs (issues du dataset *Sensor Locations*) : `location_id` (`PRIMARY KEY`), `sensor_description`, `sensor_name`, `installation_date`, `note`, `location_type`, `status`, `direction_1`, `direction_2`, `latitude`, `longitude`, `synced_at`.
 
 ### Table `pedestrian_counts`
 
 | Colonne | Type SQL | Notes |
 | :--- | :--- | :--- |
-| `id` | `BIGINT PRIMARY KEY` | Identifiant API (`BIGINT` requis, valeurs > 32 bits ; permet des upserts idempotents) |
-| `location_id` | `INTEGER NOT NULL` | Identifiant du capteur |
-| `sensing_date` | `DATE NOT NULL` | Date de la mesure |
-| `hourday` | `SMALLINT NOT NULL` | Heure (`0` à `23`) |
-| `direction_1` | `INTEGER` | Comptage direction 1 |
-| `direction_2` | `INTEGER` | Comptage direction 2 |
+| `location_id` | `INTEGER NOT NULL` | Identifiant du capteur *(clé primaire composite)* |
+| `sensing_date` | `DATE NOT NULL` | Date de la mesure *(clé primaire composite)* |
+| `hourday` | `SMALLINT NOT NULL` | Heure `0` à `23` *(clé primaire composite)* |
+| `source_id` | `BIGINT` | Identifiant d'origine du CSV ou de l'API (`BIGINT` requis) |
+| `direction_1` | `INTEGER` | Comptage direction 1 (`NULL` pour l'archive 2009–2022) |
+| `direction_2` | `INTEGER` | Comptage direction 2 (`NULL` pour l'archive 2009–2022) |
 | `pedestriancount` | `INTEGER NOT NULL` | Total des passages |
 | `sensor_name` | `TEXT` | Nom du capteur |
-| `latitude` | `DOUBLE PRECISION` | Latitude (`location.lat`) |
-| `longitude` | `DOUBLE PRECISION` | Longitude (`location.lon`) |
+| `latitude` | `DOUBLE PRECISION` | Latitude (`location.lat` ou enrichie depuis `sensors`) |
+| `longitude` | `DOUBLE PRECISION` | Longitude (`location.lon` ou enrichie depuis `sensors`) |
 | `synced_at` | `TIMESTAMPTZ NOT NULL` | Horodatage de synchronisation (`NOW()` par défaut) |
 
-Index analytiques pré-créés : `(sensing_date, hourday)`, `(location_id, sensing_date)` et `(sensor_name)`.
+- **Clé primaire composite** : `PRIMARY KEY (location_id, sensing_date, hourday)` — garantit l'absence de doublons lors du chevauchement entre archives et lors des futures synchronisations API.
+- **Index analytiques** : `(sensing_date, hourday)`, `(sensor_name)` et `(source_id)`.
 
 Se connecter à PostgreSQL avec `psql` :
 
@@ -191,7 +210,7 @@ docker compose exec db psql -U melbourne -d melbourne_pedestrian
 
 ---
 
-## 6. Scripts disponibles
+## 7. Scripts disponibles
 
 | Commande | Description |
 | :--- | :--- |
@@ -199,17 +218,23 @@ docker compose exec db psql -U melbourne -d melbourne_pedestrian
 | `npm run build` | Compile l'application pour la production |
 | `npm run start` | Lance le serveur de production (après `npm run build`) |
 | `npm run lint` | Exécute ESLint sur l'ensemble du projet |
+| `npm run db:download` | Télécharge les archives CSV historiques (2009–2026) et les capteurs dans `data/` |
+| `npm run db:import` | Importe et dédoublonne tous les CSV de `data/` dans PostgreSQL via `COPY` |
 
 ---
 
-## 7. Structure du projet
+## 8. Structure du projet
 
 ```text
 Melbourne-Pedestrian/
+├── data/                   # Exports CSV locaux 2009–2026 (ignoré par Git et Docker)
 ├── db/
 │   └── init/
-│       └── 01_schema.sql   # Schéma initial PostgreSQL (table pedestrian_counts + index)
+│       └── 01_schema.sql   # Schéma initial PostgreSQL (sensors + pedestrian_counts)
 ├── public/                 # Ressources statiques (SVG, images)
+├── scripts/
+│   ├── download-data.sh    # Téléchargement des archives CSV + capteurs
+│   └── import-data.sh      # Import massif COPY + dédoublonnage dans PostgreSQL
 ├── src/
 │   └── app/                # Routes, layouts et pages Next.js (App Router)
 │       ├── globals.css     # Styles globaux & configuration Tailwind
@@ -231,7 +256,7 @@ Melbourne-Pedestrian/
 
 ---
 
-## 8. Collaboration & Workflow Git
+## 9. Collaboration & Workflow Git
 
 Pour travailler efficacement à deux sans conflits sur `main` :
 
@@ -259,7 +284,7 @@ Pour travailler efficacement à deux sans conflits sur `main` :
 
 ---
 
-## 9. Pistes d'analyses envisagées
+## 10. Pistes d'analyses envisagées
 
 - **Profils horaires et hebdomadaires** : identifier les heures de pointe en semaine vs le week-end.
 - **Tendances historiques (2009 à aujourd'hui)** : observer l'évolution saisonnière et les ruptures (ex. période 2020–2022 vs reprise).

@@ -43,3 +43,5 @@ next-env.d.ts
 
 # local context
 CONTEXT.md
+
+data/
