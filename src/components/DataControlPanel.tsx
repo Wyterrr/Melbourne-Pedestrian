@@ -297,7 +297,7 @@ export default function DataControlPanel({
             isPlaying
               ? "Mettre en pause"
               : playbackMode === "hourly"
-                ? `Boucle 10s (00:00 → ${formatHour(maxHour)})`
+                ? `Lecture 10s par jour (00:00 → ${formatHour(maxHour)}), puis jour suivant`
                 : playbackMode === "daily"
                   ? `Boucle 10s (Jour 1 → ${maxDayInMonth})`
                   : `Boucle 10s (${MONTH_NAMES_FR[minMonthInYear - 1]} → ${MONTH_NAMES_FR[maxMonthInYear - 1]})`

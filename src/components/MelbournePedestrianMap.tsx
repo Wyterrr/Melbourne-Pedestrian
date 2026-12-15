@@ -35,6 +35,22 @@ import type {
 
 const LOOP_DURATION_MS = 10_000;
 
+function getPlaybackNow(timeZone: string, now = new Date()) {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone, year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", hourCycle: "h23",
+  }).formatToParts(now);
+  const part = (type: string) => parts.find((p) => p.type === type)!.value;
+  return { date: `${part("year")}-${part("month")}-${part("day")}`, hour: Number(part("hour")) };
+}
+
+function nextPlaybackDate(date: string, lastDate: string): string | null {
+  const next = new Date(`${date}T12:00:00Z`);
+  next.setUTCDate(next.getUTCDate() + 1);
+  const result = next.toISOString().slice(0, 10);
+  return result <= lastDate ? result : null;
+}
+
 function smoothFade(t: number): number {
   const x = Math.max(0, Math.min(1, t));
   return x * x * (3 - 2 * x);
@@ -54,7 +70,10 @@ function interpolateSeriesFrame(
   const n = steps.length;
   const pos = (progress01 % 1) * n;
   const idxA = Math.floor(pos) % n;
-  const idxB = (idxA + 1) % n;
+  // Hold the last available hour until the next cycle starts at midnight.
+  const idxB = series.mode === "hourly"
+    ? Math.min(idxA + 1, n - 1)
+    : (idxA + 1) % n;
   const rawFrac = pos - Math.floor(pos);
   const alpha = smoothFade(rawFrac);
 
@@ -454,6 +473,9 @@ export default function MelbournePedestrianMap() {
     };
   }, [selectedCity, playbackMode, activeDate, activeYearMonth, hour, isPlaying]);
 
+  // Hourly playback updates hour itself; only the other modes use it as input.
+  const seriesHour = playbackMode === "hourly" ? null : hour;
+
   // Smooth 10-second loop playback with cross-fade interpolation between states
   useEffect(() => {
     if (!isPlaying) return;
@@ -468,11 +490,36 @@ export default function MelbournePedestrianMap() {
     let cancelled = false;
     let rafId = 0;
 
+    const advanceDay = () => {
+      const current = getPlaybackNow(cityCfg.timeZone);
+      const next = nextPlaybackDate(selectedDate, current.date < maxDate ? current.date : maxDate);
+      if (next) {
+        setSelectedDate(next);
+        setHour(0);
+        setSunHourFloat(0);
+        setPlaybackProgress(0);
+      } else {
+        setIsPlaying(false);
+      }
+    };
+
     const startLoop = (
       series: PedestrianSeriesResponse,
       peak: PedestrianMapResponse
     ) => {
-      if (cancelled || series.steps.length === 0) return;
+      if (cancelled) return;
+      if (playbackMode === "hourly") {
+        const current = getPlaybackNow(cityCfg.timeZone);
+        series = { ...series, steps: series.steps.filter((step) =>
+          step.date < current.date || (step.date === current.date && step.hour <= current.hour)
+        ) };
+        if (series.steps.length === 0) {
+          advanceDay();
+          return;
+        }
+        setMaxHourForDate(series.steps[series.steps.length - 1].hour);
+      }
+      if (series.steps.length === 0) return;
 
       // Seed stickmen pool once at peak capacity so they fade in/out smoothly without resetting
       const map = mapRef.current;
@@ -490,10 +537,10 @@ export default function MelbournePedestrianMap() {
         );
       }
 
-      // Start from current hour/day/month position in the 10s cycle
+      // Hourly playback always starts at midnight; other modes keep their position.
       const startIndex = series.steps.findIndex((st) =>
         playbackMode === "hourly"
-          ? st.hour === hour
+          ? st.hour === 0
           : playbackMode === "daily"
             ? st.dayOfMonth === clampedDay
             : st.monthOfYear === clampedMonthNum
@@ -504,14 +551,15 @@ export default function MelbournePedestrianMap() {
           : 0;
 
       const startTime = performance.now() - initialOffsetMs;
-      let lastUpdateMs = 0;
+      let lastUpdateMs = -Infinity;
 
       const tick = (now: number) => {
         if (cancelled) return;
-        const elapsed = (now - startTime) % LOOP_DURATION_MS;
+        const finishedDay = playbackMode === "hourly" && now - startTime >= LOOP_DURATION_MS;
+        const elapsed = finishedDay ? LOOP_DURATION_MS - 0.001 : (now - startTime) % LOOP_DURATION_MS;
         const progress = elapsed / LOOP_DURATION_MS;
 
-        if (now - lastUpdateMs >= 65) {
+        if (finishedDay || now - lastUpdateMs >= 65) {
           lastUpdateMs = now;
           const frame = interpolateSeriesFrame(series, progress);
           setData(frame.response);
@@ -536,10 +584,14 @@ export default function MelbournePedestrianMap() {
           }
         }
 
+        if (finishedDay) {
+          advanceDay();
+          return;
+        }
         rafId = requestAnimationFrame(tick);
       };
 
-      rafId = requestAnimationFrame(tick);
+      tick(startTime + initialOffsetMs);
     };
 
     const cached = seriesCacheRef.current;
@@ -571,7 +623,8 @@ export default function MelbournePedestrianMap() {
           if (cancelled) return;
           setSeriesLoading(false);
           if (series.steps.length === 0) {
-            setIsPlaying(false);
+            if (playbackMode === "hourly") advanceDay();
+            else setIsPlaying(false);
             return;
           }
           const peak = buildPeakStepResponse(series);
@@ -602,7 +655,7 @@ export default function MelbournePedestrianMap() {
     };
     // Intentionally start/stop loop only when Play or series identity changes
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isPlaying, selectedCity, playbackMode, selectedDate, selectedMonth, selectedYear, hour]);
+  }, [isPlaying, selectedCity, playbackMode, selectedDate, selectedMonth, selectedYear, seriesHour, maxDate, cityCfg.timeZone]);
 
   // Helper to recompute weighted street segments for heatmap / stickmen
   const syncStreetVisuals = useCallback((map: maplibregl.Map) => {
