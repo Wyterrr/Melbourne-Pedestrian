@@ -167,9 +167,9 @@ export async function getAnalyticsMapData(
         : 0;
 
     kpis = {
-      headlineLabel: "Rebond moyen (2025–2026 vs 2019)",
+      headlineLabel: "Évolution moyenne (2025–2026 vs 2019)",
       headlineValue: formatSignedPct(avgRecovery),
-      subLabel: `${positiveCount} en hausse · ${negativeCount} en retrait`,
+      subLabel: `${validValues.length} capteurs comparables · ${positiveCount} en hausse · ${negativeCount} en retrait`,
       sensorsWithMetric: validValues.length,
       totalSensors: sensors.length,
       positiveCount,
@@ -432,11 +432,11 @@ export async function getAnalyticsMapData(
     const yearPoint = networkHistory.find((n) => n.year === resolvedYear);
 
     kpis = {
-      headlineLabel: `Moyenne réseau en ${resolvedYear}`,
+      headlineLabel: "Moyenne réseau en " + resolvedYear,
       headlineValue: yearPoint
-        ? `${Math.round(yearPoint.avgPerSensor)} /h`
+        ? `${Math.round(yearPoint.avgPerSensor)} piétons/h`
         : "—",
-      subLabel: `${deltas.length} capteurs actifs · ${aboveCount} > moy. hist.`,
+      subLabel: `${deltas.length} capteurs actifs · ${aboveCount} au-dessus de leur moyenne`,
       sensorsWithMetric: deltas.length,
       totalSensors: sensors.length,
       positiveCount: aboveCount,

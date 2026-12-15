@@ -15,7 +15,7 @@ export default function AppTabNav() {
   return (
     <nav
       aria-label="Navigation principale"
-      className="fixed top-4 left-1/2 z-30 flex -translate-x-1/2 items-center gap-1 rounded-xl border-2 border-zinc-900/85 bg-white/94 p-1 shadow-[0_8px_24px_rgba(0,0,0,0.08)] backdrop-blur-md"
+      className="fixed bottom-4 left-1/2 z-30 flex -translate-x-1/2 items-center gap-1 rounded-xl border-2 border-zinc-900/85 bg-white/94 p-1 shadow-[0_8px_24px_rgba(0,0,0,0.1)] backdrop-blur-md"
     >
       {TABS.map(({ href, label, icon: Icon }) => {
         const active =
