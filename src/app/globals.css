@@ -45,8 +45,8 @@ input[type="range"].mono-slider::-webkit-slider-thumb {
   height: 16px;
   border-radius: 9999px;
   background: #ffffff;
-  border: 2px solid #18181b;
-  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.2);
+  border: 2.5px solid #0d9488;
+  box-shadow: 0 1px 4px rgba(13, 148, 136, 0.28);
   cursor: pointer;
   transition: transform 0.12s ease;
 }
@@ -60,7 +60,7 @@ input[type="range"].mono-slider::-moz-range-thumb {
   height: 16px;
   border-radius: 9999px;
   background: #ffffff;
-  border: 2px solid #18181b;
-  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.2);
+  border: 2.5px solid #0d9488;
+  box-shadow: 0 1px 4px rgba(13, 148, 136, 0.28);
   cursor: pointer;
 }

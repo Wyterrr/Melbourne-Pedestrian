@@ -231,10 +231,12 @@ export const MONOCHROME_3D_STYLE: StyleSpecification = {
       type: "fill",
       source: "openmaptiles",
       "source-layer": "building",
-      maxzoom: 14.1,
+      layout: {
+        visibility: "none",
+      },
       paint: {
         "fill-color": "#ffffff",
-        "fill-outline-color": "#cbd5e1",
+        "fill-outline-color": "#94a3b8",
       },
     },
     {
