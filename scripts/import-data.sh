@@ -326,6 +326,9 @@ run_psql -c "
   ANALYZE pedestrian_counts;
 "
 
+echo "Mise à jour des vues matérialisées analytiques..."
+run_psql < "$ROOT_DIR/db/init/02_analytics_views.sql"
+
 echo "=== Résumé de la base PostgreSQL ==="
 run_psql -c "SELECT COUNT(*) AS total_sensors FROM sensors;"
 run_psql -c "
