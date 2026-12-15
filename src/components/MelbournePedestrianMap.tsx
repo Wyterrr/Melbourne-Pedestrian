@@ -1,13 +1,22 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import * as maplibregl from "maplibre-gl";
 import { Compass, Loader2 } from "lucide-react";
 import DataControlPanel from "@/components/DataControlPanel";
 import OptionsPanel from "@/components/OptionsPanel";
+import SolarIndicator from "@/components/SolarIndicator";
 import { createCartoonBuildingsLayer } from "@/lib/cartoon-buildings-layer";
-import { MELBOURNE_CBD_VIEW, MONOCHROME_3D_STYLE } from "@/lib/map-style";
+import { getCityConfig, resolveCityId, DEFAULT_CITY_ID, type CityId } from "@/lib/cities";
+import { applyMapTheme, MONOCHROME_3D_STYLE } from "@/lib/map-style";
 import { createPedestrianStickmenLayer } from "@/lib/pedestrian-stickmen-layer";
+import { computeSolarPosition } from "@/lib/solar";
+import {
+  SENSOR_CATEGORIES,
+  SENSOR_CATEGORY_ORDER,
+  getSensorCategoryMeta,
+} from "@/lib/sensor-category";
 import {
   extractContinuousStreetPaths,
   extractWeightedStreetSegments,
@@ -20,6 +29,7 @@ import type {
   PedestrianSeriesResponse,
   PedestrianSeriesStep,
   PlaybackMode,
+  SensorCategory,
   SensorTraffic,
 } from "@/types/pedestrian";
 
@@ -36,17 +46,25 @@ function interpolateSeriesFrame(
 ): {
   response: PedestrianMapResponse;
   displayHour: number;
+  displayHourFloat: number;
   displayDay: number;
+  displayMonth: number;
 } {
   const { steps, sensors: sensorMeta } = series;
   const n = steps.length;
   const pos = (progress01 % 1) * n;
   const idxA = Math.floor(pos) % n;
   const idxB = (idxA + 1) % n;
-  const alpha = smoothFade(pos - Math.floor(pos));
+  const rawFrac = pos - Math.floor(pos);
+  const alpha = smoothFade(rawFrac);
 
   const stepA = steps[idxA];
   const stepB = steps[idxB];
+  const hourDiff =
+    stepB.hour >= stepA.hour
+      ? stepB.hour - stepA.hour
+      : stepB.hour + 24 - stepA.hour;
+  const displayHourFloat = (stepA.hour + hourDiff * rawFrac) % 24;
 
   const sensors: SensorTraffic[] = [];
   let totalCount = 0;
@@ -110,7 +128,9 @@ function interpolateSeriesFrame(
       updatedAt: new Date().toISOString(),
     },
     displayHour: stepA.hour,
+    displayHourFloat,
     displayDay: stepA.dayOfMonth,
+    displayMonth: stepA.monthOfYear ?? 1,
   };
 }
 
@@ -178,27 +198,51 @@ function toGeoJson(
   const safeMax = Math.max(maxCount, 1);
   return {
     type: "FeatureCollection",
-    features: sensors.map((s) => ({
-      type: "Feature",
-      geometry: {
-        type: "Point",
-        coordinates: [s.lon, s.lat],
-      },
-      properties: {
-        location_id: s.location_id,
-        sensor_name: s.sensor_name,
-        sensor_description: s.sensor_description,
-        count: s.count,
-        ratio: Math.min(1, s.count / safeMax),
-        selected: s.location_id === selectedId ? 1 : 0,
-      },
-    })),
+    features: sensors.map((s) => {
+      const catMeta = getSensorCategoryMeta(s.category);
+      return {
+        type: "Feature",
+        geometry: {
+          type: "Point",
+          coordinates: [s.lon, s.lat],
+        },
+        properties: {
+          location_id: s.location_id,
+          sensor_name: s.sensor_name,
+          sensor_description: s.sensor_description,
+          category: s.category,
+          categoryLabel: catMeta.label,
+          categoryColor: catMeta.color,
+          count: s.count,
+          ratio: Math.min(1, s.count / safeMax),
+          selected: s.location_id === selectedId ? 1 : 0,
+        },
+      };
+    }),
   };
 }
 
+const emptySubscribe = () => () => {};
+
 export default function MelbournePedestrianMap() {
+  const router = useRouter();
+  const pathname = usePathname();
+  const searchParams = useSearchParams();
+  const isClient = useSyncExternalStore(
+    emptySubscribe,
+    () => true,
+    () => false
+  );
+  const selectedCity = isClient
+    ? resolveCityId(searchParams.get("city"))
+    : DEFAULT_CITY_ID;
+  const cityCfg = getCityConfig(selectedCity);
+
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<maplibregl.Map | null>(null);
+  const initialCityViewRef = useRef(cityCfg.view);
+  const cityFocusCenterRef = useRef<[number, number]>(cityCfg.view.center);
+  const is3DEnabledRef = useRef<boolean>(true);
   const buildingsLayerRef = useRef<ReturnType<
     typeof createCartoonBuildingsLayer
   > | null>(null);
@@ -208,13 +252,17 @@ export default function MelbournePedestrianMap() {
   const calloutMarkersRef = useRef<maplibregl.Marker[]>([]);
 
   // Temporal / Data controls
+  const [hasCityData, setHasCityData] = useState<boolean>(true);
   const [minDate, setMinDate] = useState<string>("2009-05-01");
   const [maxDate, setMaxDate] = useState<string>("2026-12-12");
   const [playbackMode, setPlaybackMode] = useState<PlaybackMode>("hourly");
   const [selectedDate, setSelectedDate] = useState<string>("2026-12-12");
   const [selectedMonth, setSelectedMonth] = useState<string>("2026-12");
   const [selectedDay, setSelectedDay] = useState<number>(12);
+  const [selectedYear, setSelectedYear] = useState<number>(2026);
+  const [selectedMonthNum, setSelectedMonthNum] = useState<number>(12);
   const [hour, setHour] = useState<number>(14);
+  const [sunHourFloat, setSunHourFloat] = useState<number>(14);
   const [maxHourForDate, setMaxHourForDate] = useState<number>(23);
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
   const [seriesLoading, setSeriesLoading] = useState<boolean>(false);
@@ -229,6 +277,13 @@ export default function MelbournePedestrianMap() {
   });
   const [peopleDensityPercent, setPeopleDensityPercent] =
     useState<number>(100);
+  const [visibleCategories, setVisibleCategories] = useState<
+    Record<SensorCategory, boolean>
+  >({
+    office: true,
+    leisure: true,
+    other: true,
+  });
 
   // Data & map state
   const [data, setData] = useState<PedestrianMapResponse | null>(null);
@@ -256,7 +311,8 @@ export default function MelbournePedestrianMap() {
     activeModesRef.current = activeModes;
     peopleDensityRef.current = peopleDensityPercent;
     isPlayingRef.current = isPlaying;
-  }, [data, activeModes, peopleDensityPercent, isPlaying]);
+    is3DEnabledRef.current = is3DEnabled;
+  }, [data, activeModes, peopleDensityPercent, isPlaying, is3DEnabled]);
 
   useEffect(() => {
     const t = setTimeout(() => setSafetyTimeoutElapsed(true), 4500);
@@ -271,33 +327,88 @@ export default function MelbournePedestrianMap() {
     [selectedMonth, maxDate]
   );
 
+  const categoryCounts = useMemo(() => {
+    const counts: Record<SensorCategory, number> = {
+      office: 0,
+      leisure: 0,
+      other: 0,
+    };
+    if (!data) return counts;
+    for (const s of data.sensors) {
+      counts[s.category ?? "other"] += 1;
+    }
+    return counts;
+  }, [data]);
+
   const clampedDay = Math.min(selectedDay, maxDayInMonth);
   const activeDate =
     playbackMode === "hourly"
       ? selectedDate
       : `${selectedMonth}-${String(clampedDay).padStart(2, "0")}`;
 
-  // Fetch DB min/max date bounds on mount
+  const minYearBound = Number(minDate.slice(0, 4)) || 2009;
+  const minMonthBound = Number(minDate.slice(5, 7)) || 5;
+  const maxYearBound = Number(maxDate.slice(0, 4)) || 2026;
+  const maxMonthBound = Number(maxDate.slice(5, 7)) || 12;
+  const minMonthInYear = selectedYear === minYearBound ? minMonthBound : 1;
+  const maxMonthInYear = selectedYear === maxYearBound ? maxMonthBound : 12;
+  const clampedMonthNum = Math.max(
+    minMonthInYear,
+    Math.min(maxMonthInYear, selectedMonthNum)
+  );
+  const activeYearMonth = `${selectedYear}-${String(clampedMonthNum).padStart(2, "0")}`;
+
+  // Fetch DB min/max date bounds + active day/sensor focus whenever selectedCity changes
   useEffect(() => {
+    seriesCacheRef.current = null;
     const controller = new AbortController();
-    fetch("/api/pedestrians/meta", { signal: controller.signal })
+    fetch(`/api/pedestrians/meta?city=${encodeURIComponent(selectedCity)}`, {
+      signal: controller.signal,
+    })
       .then((res) => (res.ok ? res.json() : null))
       .then((meta: PedestrianMetaResponse | null) => {
         if (!meta) return;
+        const targetDate = meta.defaultDate ?? meta.maxDate;
+        const targetHour =
+          typeof meta.defaultHour === "number" ? meta.defaultHour : 14;
+        setHasCityData(meta.hasData !== false);
         setMinDate(meta.minDate);
         setMaxDate(meta.maxDate);
-        setSelectedDate(meta.maxDate);
-        setSelectedMonth(meta.maxDate.slice(0, 7));
-        const d = Number(meta.maxDate.slice(8, 10));
+        setSelectedDate(targetDate);
+        setSelectedMonth(targetDate.slice(0, 7));
+        const d = Number(targetDate.slice(8, 10));
         if (Number.isFinite(d)) setSelectedDay(d);
+        const y = Number(targetDate.slice(0, 4));
+        const m = Number(targetDate.slice(5, 7));
+        if (Number.isFinite(y)) setSelectedYear(y);
+        if (Number.isFinite(m)) setSelectedMonthNum(m);
+        setHour(targetHour);
+        setSunHourFloat(targetHour);
+
+        const targetCenter: [number, number] = meta.focusSensor
+          ? [meta.focusSensor.lon, meta.focusSensor.lat]
+          : cityCfg.view.center;
+        cityFocusCenterRef.current = targetCenter;
+
+        buildingsLayerRef.current?.setOrigin(targetCenter);
+        stickmenLayerRef.current?.setOrigin(targetCenter);
+        if (mapRef.current) {
+          mapRef.current.flyTo({
+            center: targetCenter,
+            zoom: cityCfg.view.zoom,
+            pitch: is3DEnabledRef.current ? cityCfg.view.pitch : 0,
+            bearing: cityCfg.view.bearing,
+            duration: 950,
+          });
+        }
       })
       .catch(() => {
         // Ignore abort / fallback to defaults
       });
     return () => controller.abort();
-  }, []);
+  }, [selectedCity, cityCfg.view.bearing, cityCfg.view.center, cityCfg.view.pitch, cityCfg.view.zoom]);
 
-  // Fetch pedestrian data for activeDate + hour (skipped while 10s series playback is running)
+  // Fetch pedestrian data for activeDate/activeYearMonth + hour (skipped while 10s series playback is running)
   useEffect(() => {
     if (isPlaying) return;
     const controller = new AbortController();
@@ -305,10 +416,11 @@ export default function MelbournePedestrianMap() {
       setLoading(true);
       setError(null);
       try {
-        const res = await fetch(
-          `/api/pedestrians?date=${encodeURIComponent(activeDate)}&hour=${hour}`,
-          { signal: controller.signal }
-        );
+        const url =
+          playbackMode === "yearly"
+            ? `/api/pedestrians?city=${encodeURIComponent(selectedCity)}&month=${encodeURIComponent(activeYearMonth)}&hour=${hour}`
+            : `/api/pedestrians?city=${encodeURIComponent(selectedCity)}&date=${encodeURIComponent(activeDate)}&hour=${hour}`;
+        const res = await fetch(url, { signal: controller.signal });
         if (!res.ok) {
           const payload = await res.json().catch(() => ({}));
           throw new Error(payload.error || `Erreur API (${res.status})`);
@@ -340,7 +452,7 @@ export default function MelbournePedestrianMap() {
       clearTimeout(timer);
       controller.abort();
     };
-  }, [activeDate, hour, isPlaying]);
+  }, [selectedCity, playbackMode, activeDate, activeYearMonth, hour, isPlaying]);
 
   // Smooth 10-second loop playback with cross-fade interpolation between states
   useEffect(() => {
@@ -348,8 +460,10 @@ export default function MelbournePedestrianMap() {
 
     const seriesKey =
       playbackMode === "hourly"
-        ? `hourly_${selectedDate}`
-        : `daily_${selectedMonth}_${hour}`;
+        ? `${selectedCity}_hourly_${selectedDate}`
+        : playbackMode === "daily"
+          ? `${selectedCity}_daily_${selectedMonth}_${hour}`
+          : `${selectedCity}_yearly_${selectedYear}_${hour}`;
 
     let cancelled = false;
     let rafId = 0;
@@ -376,11 +490,13 @@ export default function MelbournePedestrianMap() {
         );
       }
 
-      // Start from current hour/day position in the 10s cycle
+      // Start from current hour/day/month position in the 10s cycle
       const startIndex = series.steps.findIndex((st) =>
         playbackMode === "hourly"
           ? st.hour === hour
-          : st.dayOfMonth === clampedDay
+          : playbackMode === "daily"
+            ? st.dayOfMonth === clampedDay
+            : st.monthOfYear === clampedMonthNum
       );
       const initialOffsetMs =
         startIndex >= 0
@@ -403,8 +519,13 @@ export default function MelbournePedestrianMap() {
 
           if (playbackMode === "hourly") {
             setHour(frame.displayHour);
-          } else {
+            setSunHourFloat(frame.displayHourFloat);
+          } else if (playbackMode === "daily") {
             setSelectedDay(frame.displayDay);
+            setSunHourFloat(hour);
+          } else {
+            setSelectedMonthNum(frame.displayMonth);
+            setSunHourFloat(hour);
           }
 
           if (stickmenLayerRef.current && activeModesRef.current.people) {
@@ -428,12 +549,14 @@ export default function MelbournePedestrianMap() {
       const controller = new AbortController();
       const url =
         playbackMode === "hourly"
-          ? `/api/pedestrians/series?mode=hourly&date=${encodeURIComponent(
+          ? `/api/pedestrians/series?city=${encodeURIComponent(selectedCity)}&mode=hourly&date=${encodeURIComponent(
               selectedDate
             )}`
-          : `/api/pedestrians/series?mode=daily&month=${encodeURIComponent(
-              selectedMonth
-            )}&hour=${hour}`;
+          : playbackMode === "daily"
+            ? `/api/pedestrians/series?city=${encodeURIComponent(selectedCity)}&mode=daily&month=${encodeURIComponent(
+                selectedMonth
+              )}&hour=${hour}`
+            : `/api/pedestrians/series?city=${encodeURIComponent(selectedCity)}&mode=yearly&year=${selectedYear}&hour=${hour}`;
 
       Promise.resolve()
         .then(() => {
@@ -479,7 +602,7 @@ export default function MelbournePedestrianMap() {
     };
     // Intentionally start/stop loop only when Play or series identity changes
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isPlaying, playbackMode, selectedDate, selectedMonth]);
+  }, [isPlaying, selectedCity, playbackMode, selectedDate, selectedMonth, selectedYear, hour]);
 
   // Helper to recompute weighted street segments for heatmap / stickmen
   const syncStreetVisuals = useCallback((map: maplibregl.Map) => {
@@ -543,13 +666,14 @@ export default function MelbournePedestrianMap() {
 
     maplibregl.setWorkerUrl("/maplibre-gl-worker.mjs");
 
+    const initialView = initialCityViewRef.current;
     const map = new maplibregl.Map({
       container: mapContainerRef.current,
       style: MONOCHROME_3D_STYLE,
-      center: MELBOURNE_CBD_VIEW.center,
-      zoom: MELBOURNE_CBD_VIEW.zoom,
-      pitch: MELBOURNE_CBD_VIEW.pitch,
-      bearing: MELBOURNE_CBD_VIEW.bearing,
+      center: initialView.center,
+      zoom: initialView.zoom,
+      pitch: initialView.pitch,
+      bearing: initialView.bearing,
       maxPitch: 60,
       minZoom: 12.5,
       maxZoom: 18.5,
@@ -664,12 +788,12 @@ export default function MelbournePedestrianMap() {
       );
 
       // 3D buildings layer
-      const buildingsLayer = createCartoonBuildingsLayer();
+      const buildingsLayer = createCartoonBuildingsLayer(initialView.center);
       buildingsLayerRef.current = buildingsLayer;
       map.addLayer(buildingsLayer);
 
       // 3D animated walking stickmen layer (after buildings so depth buffer occludes behind buildings)
-      const stickmenLayer = createPedestrianStickmenLayer();
+      const stickmenLayer = createPedestrianStickmenLayer(initialView.center);
       stickmenLayerRef.current = stickmenLayer;
       map.addLayer(stickmenLayer);
 
@@ -695,16 +819,16 @@ export default function MelbournePedestrianMap() {
             1,
             52,
           ],
-          "circle-color": "#0284c7",
+          "circle-color": ["get", "categoryColor"],
           "circle-blur": 0.85,
           "circle-opacity": [
             "interpolate",
             ["linear"],
             ["get", "ratio"],
             0,
-            0.06,
+            0.08,
             0.5,
-            0.16,
+            0.18,
             1,
             0.28,
           ],
@@ -725,20 +849,20 @@ export default function MelbournePedestrianMap() {
           "circle-color": [
             "case",
             ["==", ["get", "selected"], 1],
-            "#0d9488",
+            ["get", "categoryColor"],
             "#ffffff",
           ],
           "circle-stroke-color": [
             "case",
             ["==", ["get", "selected"], 1],
-            "#0f766e",
-            "#0284c7",
+            "#09090b",
+            ["get", "categoryColor"],
           ],
           "circle-stroke-width": [
             "case",
             ["==", ["get", "selected"], 1],
             3,
-            2,
+            2.4,
           ],
           "circle-opacity": 0.98,
         },
@@ -754,7 +878,7 @@ export default function MelbournePedestrianMap() {
             "case",
             ["==", ["get", "selected"], 1],
             "#ffffff",
-            "#0284c7",
+            ["get", "categoryColor"],
           ],
         },
       });
@@ -827,6 +951,60 @@ export default function MelbournePedestrianMap() {
     };
   }, [syncStreetVisuals]);
 
+  // Compute real astronomical solar position for active city, date, and hour
+  const effectiveSunHour =
+    isPlaying && playbackMode === "hourly" ? sunHourFloat : hour;
+  const effectiveSunDate =
+    playbackMode === "yearly" ? `${activeYearMonth}-15` : activeDate;
+
+  const solarPosition = useMemo(
+    () =>
+      computeSolarPosition({
+        date: effectiveSunDate,
+        hour: effectiveSunHour,
+        lat: cityCfg.view.center[1],
+        lon: cityCfg.view.center[0],
+        timeZone: cityCfg.timeZone,
+      }),
+    [effectiveSunDate, effectiveSunHour, cityCfg.view.center, cityCfg.timeZone]
+  );
+
+  // Sync 3D sun orb, dynamic building lighting/shadows, night basemap theme, and sky atmosphere
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapReady) return;
+
+    const isNight = solarPosition.phase === "night";
+    applyMapTheme(map, isNight);
+
+    if (buildingsLayerRef.current) {
+      buildingsLayerRef.current.setSunState(is3DEnabled ? solarPosition : null);
+    }
+
+    if (stickmenLayerRef.current) {
+      stickmenLayerRef.current.setNightMode(isNight);
+    }
+
+    if (typeof map.setSky === "function") {
+      if (is3DEnabled) {
+        map.setSky({
+          "sky-color": solarPosition.skyColorHex,
+          "horizon-color": solarPosition.horizonColorHex,
+          "fog-color": solarPosition.fogColorHex,
+          "sky-horizon-blend": 0.85,
+        });
+      } else {
+        map.setSky({
+          "sky-color": isNight ? "#090d16" : "#f3f1eb",
+          "horizon-color": isNight ? "#0f172a" : "#f3f1eb",
+          "fog-color": isNight ? "#090d16" : "#f3f1eb",
+          "sky-horizon-blend": 0.5,
+        });
+      }
+    }
+    map.triggerRepaint();
+  }, [mapReady, is3DEnabled, solarPosition]);
+
   // Handle 3D ON/OFF toggle
   useEffect(() => {
     const map = mapRef.current;
@@ -846,10 +1024,30 @@ export default function MelbournePedestrianMap() {
     }
 
     map.easeTo({
-      pitch: is3DEnabled ? MELBOURNE_CBD_VIEW.pitch : 0,
+      pitch: is3DEnabled ? cityCfg.view.pitch : 0,
       duration: 500,
     });
-  }, [is3DEnabled, mapReady]);
+  }, [is3DEnabled, mapReady, cityCfg.view.pitch]);
+
+  // Keep prevCityRef synchronized when switching cities
+  const prevCityRef = useRef<CityId>(selectedCity);
+  useEffect(() => {
+    if (!mapReady || !mapRef.current) return;
+    if (prevCityRef.current === selectedCity) return;
+    prevCityRef.current = selectedCity;
+    cityFocusCenterRef.current = cityCfg.view.center;
+
+    buildingsLayerRef.current?.setOrigin(cityCfg.view.center);
+    stickmenLayerRef.current?.setOrigin(cityCfg.view.center);
+
+    mapRef.current.flyTo({
+      center: cityCfg.view.center,
+      zoom: cityCfg.view.zoom,
+      pitch: is3DEnabled ? cityCfg.view.pitch : 0,
+      bearing: cityCfg.view.bearing,
+      duration: 950,
+    });
+  }, [selectedCity, cityCfg, mapReady, is3DEnabled]);
 
   // Handle Stackable Visualization Modes & Data updates
   useEffect(() => {
@@ -904,25 +1102,31 @@ export default function MelbournePedestrianMap() {
       buildingsLayerRef.current.syncBuildings(map);
     }
 
+    const visibleSensors = data.sensors.filter(
+      (s) => visibleCategories[s.category ?? "other"]
+    );
+
     const sensorSource = map.getSource("pedestrian-sensors") as
       | maplibregl.GeoJSONSource
       | undefined;
     if (sensorSource) {
       sensorSource.setData(
-        toGeoJson(data.sensors, data.maxSensorCount, selectedSensorId)
+        toGeoJson(visibleSensors, data.maxSensorCount, selectedSensorId)
       );
     }
 
     const selected =
       showSensors && selectedSensorId !== null
-        ? data.sensors.find((s) => s.location_id === selectedSensorId) ?? null
+        ? visibleSensors.find((s) => s.location_id === selectedSensorId) ?? null
         : null;
 
     if (selected) {
+      const catMeta = getSensorCategoryMeta(selected.category);
+
       const card = document.createElement("div");
       card.style.zIndex = "20";
       card.className =
-        "w-[250px] rounded-xl border border-teal-500/80 bg-white/96 p-3 text-left shadow-[0_12px_28px_rgba(15,23,42,0.16)] backdrop-blur-md";
+        "w-[258px] rounded-xl border-2 border-zinc-900/85 bg-white/95 p-3 text-left shadow-[0_8px_24px_rgba(0,0,0,0.08)] backdrop-blur-md";
 
       const header = document.createElement("div");
       header.className = "flex items-start justify-between gap-2";
@@ -930,23 +1134,38 @@ export default function MelbournePedestrianMap() {
       const titleWrap = document.createElement("div");
       titleWrap.className = "min-w-0";
 
-      const meta = document.createElement("div");
+      const topRow = document.createElement("div");
+      topRow.className = "mb-1 flex flex-wrap items-center gap-1.5";
+
+      const meta = document.createElement("span");
       meta.className =
-        "font-mono text-[10px] uppercase tracking-wider text-teal-700";
+        "font-mono text-[10px] uppercase tracking-wider text-zinc-500";
       meta.textContent = `#${selected.location_id} · ${selected.sensor_name}`;
 
+      const catBadge = document.createElement("span");
+      catBadge.className = `inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-semibold ${catMeta.badgeClass}`;
+      const catDot = document.createElement("span");
+      catDot.className = `h-1.5 w-1.5 rounded-full ${catMeta.dotClass}`;
+      const catLabel = document.createElement("span");
+      catLabel.textContent = catMeta.label;
+      catBadge.appendChild(catDot);
+      catBadge.appendChild(catLabel);
+
+      topRow.appendChild(meta);
+      topRow.appendChild(catBadge);
+
       const title = document.createElement("div");
-      title.className = "text-xs font-bold text-slate-900 leading-snug";
+      title.className = "text-xs font-bold text-zinc-900 leading-snug";
       title.textContent = selected.sensor_description;
 
-      titleWrap.appendChild(meta);
+      titleWrap.appendChild(topRow);
       titleWrap.appendChild(title);
 
       const closeBtn = document.createElement("button");
       closeBtn.type = "button";
       closeBtn.ariaLabel = "Fermer";
       closeBtn.className =
-        "rounded-md px-1.5 py-0.5 text-xs font-bold text-slate-400 hover:bg-slate-100 hover:text-slate-800 cursor-pointer";
+        "rounded-md px-1.5 py-0.5 text-xs font-bold text-zinc-400 hover:bg-zinc-100 hover:text-zinc-900 cursor-pointer";
       closeBtn.textContent = "×";
       closeBtn.addEventListener("click", (ev) => {
         ev.stopPropagation();
@@ -959,14 +1178,14 @@ export default function MelbournePedestrianMap() {
 
       const metricRow = document.createElement("div");
       metricRow.className =
-        "mt-2 flex items-baseline justify-between gap-2 border-t border-slate-100 pt-2";
+        "mt-2 flex items-baseline justify-between gap-2 border-t border-zinc-200 pt-2";
 
       const countWrap = document.createElement("div");
       const countNum = document.createElement("span");
-      countNum.className = "font-mono text-base font-bold text-slate-900";
+      countNum.className = "font-mono text-base font-bold text-zinc-900";
       countNum.textContent = formatNumber(selected.count);
       const countUnit = document.createElement("span");
-      countUnit.className = "ml-1 text-[11px] text-slate-500";
+      countUnit.className = "ml-1 text-[11px] text-zinc-500";
       countUnit.textContent = "piétons/h";
       countWrap.appendChild(countNum);
       countWrap.appendChild(countUnit);
@@ -977,8 +1196,8 @@ export default function MelbournePedestrianMap() {
         const badge = document.createElement("span");
         badge.className = `rounded-md px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
           isPos
-            ? "bg-emerald-50 text-emerald-700 border border-emerald-200"
-            : "bg-rose-50 text-rose-700 border border-rose-200"
+            ? "bg-zinc-900 text-white"
+            : "bg-zinc-100 text-zinc-700 border border-zinc-300"
         }`;
         badge.textContent = `${isPos ? "+" : ""}${selected.deltaPercent}% vs moy.`;
         metricRow.appendChild(badge);
@@ -991,7 +1210,7 @@ export default function MelbournePedestrianMap() {
 
         const dirLabels = document.createElement("div");
         dirLabels.className =
-          "flex justify-between text-[10px] text-slate-500 font-medium";
+          "flex justify-between text-[10px] text-zinc-500 font-medium";
         const d1 = document.createElement("span");
         d1.textContent = `${selected.direction_1 || "Dir. 1"}: ${formatNumber(
           selected.direction1Count
@@ -1005,9 +1224,9 @@ export default function MelbournePedestrianMap() {
 
         const barBg = document.createElement("div");
         barBg.className =
-          "flex h-1.5 w-full overflow-hidden rounded-full bg-slate-200";
+          "flex h-1.5 w-full overflow-hidden rounded-full bg-zinc-200";
         const barFill = document.createElement("div");
-        barFill.className = "bg-sky-600";
+        barFill.className = "bg-zinc-900";
         barFill.style.width = `${Math.round(
           (selected.direction1Count / Math.max(selected.count, 1)) * 100
         )}%`;
@@ -1039,19 +1258,36 @@ export default function MelbournePedestrianMap() {
     mapReady,
     selectedSensorId,
     activeModes,
+    visibleCategories,
     peopleDensityPercent,
     syncStreetVisuals,
   ]);
 
+  const handleCityChange = useCallback(
+    (nextCity: CityId) => {
+      if (nextCity === selectedCity) return;
+      setIsPlaying(false);
+      setSelectedSensorId(null);
+      seriesCacheRef.current = null;
+      setData(null);
+      const params = new URLSearchParams(searchParams.toString());
+      if (nextCity === "melbourne") params.delete("city");
+      else params.set("city", nextCity);
+      const qs = params.toString();
+      router.replace(qs ? `${pathname}?${qs}` : pathname, { scroll: false });
+    },
+    [selectedCity, searchParams, pathname, router]
+  );
+
   const handleResetView = useCallback(() => {
     mapRef.current?.flyTo({
-      center: MELBOURNE_CBD_VIEW.center,
-      zoom: MELBOURNE_CBD_VIEW.zoom,
-      pitch: is3DEnabled ? MELBOURNE_CBD_VIEW.pitch : 0,
-      bearing: MELBOURNE_CBD_VIEW.bearing,
+      center: cityFocusCenterRef.current,
+      zoom: cityCfg.view.zoom,
+      pitch: is3DEnabled ? cityCfg.view.pitch : 0,
+      bearing: cityCfg.view.bearing,
       duration: 750,
     });
-  }, [is3DEnabled]);
+  }, [is3DEnabled, cityCfg]);
 
   const handleMonthChange = useCallback(
     (nextMonth: string) => {
@@ -1063,13 +1299,29 @@ export default function MelbournePedestrianMap() {
     [maxDate]
   );
 
+  const handleYearChange = useCallback(
+    (nextYear: number) => {
+      setIsPlaying(false);
+      setSelectedYear(nextYear);
+      const nextMinM = nextYear === minYearBound ? minMonthBound : 1;
+      const nextMaxM = nextYear === maxYearBound ? maxMonthBound : 12;
+      setSelectedMonthNum((prev) =>
+        Math.max(nextMinM, Math.min(nextMaxM, prev))
+      );
+    },
+    [minYearBound, minMonthBound, maxYearBound, maxMonthBound]
+  );
+
   return (
-    <div className="relative h-screen w-screen overflow-hidden bg-[#f3f1eb] select-none">
+    <div className="relative h-screen w-screen overflow-hidden bg-[#f4f4f5] select-none">
       {/* 3D Map Canvas */}
       <div ref={mapContainerRef} className="h-full w-full" />
 
       {/* Top-Left Data & Playback Control Card */}
       <DataControlPanel
+        selectedCity={selectedCity}
+        onCityChange={handleCityChange}
+        hasCityData={hasCityData}
         data={data}
         loading={loading}
         seriesLoading={seriesLoading}
@@ -1087,6 +1339,10 @@ export default function MelbournePedestrianMap() {
           setSelectedMonth(date.slice(0, 7));
           const d = Number(date.slice(8, 10));
           if (Number.isFinite(d)) setSelectedDay(d);
+          const y = Number(date.slice(0, 4));
+          const m = Number(date.slice(5, 7));
+          if (Number.isFinite(y)) setSelectedYear(y);
+          if (Number.isFinite(m)) setSelectedMonthNum(m);
         }}
         selectedMonth={selectedMonth}
         onMonthChange={handleMonthChange}
@@ -1096,11 +1352,21 @@ export default function MelbournePedestrianMap() {
           setIsPlaying(false);
           setSelectedDay(day);
         }}
+        selectedYear={selectedYear}
+        onYearChange={handleYearChange}
+        selectedMonthNum={clampedMonthNum}
+        minMonthInYear={minMonthInYear}
+        maxMonthInYear={maxMonthInYear}
+        onMonthNumChange={(m) => {
+          setIsPlaying(false);
+          setSelectedMonthNum(m);
+        }}
         hour={hour}
         maxHour={playbackMode === "hourly" ? maxHourForDate : 23}
         onHourChange={(h) => {
           setIsPlaying(false);
           setHour(h);
+          setSunHourFloat(h);
         }}
         isPlaying={isPlaying}
         playbackProgress={isPlaying ? playbackProgress : 0}
@@ -1128,42 +1394,75 @@ export default function MelbournePedestrianMap() {
 
       {/* Bottom-Left Dynamic Legend Card */}
       {(activeModes.sensors || activeModes.heatmap || activeModes.people) && (
-        <aside className="pointer-events-auto absolute bottom-4 left-4 z-10 flex flex-col gap-2 rounded-2xl border border-slate-300/90 bg-white/94 px-3.5 py-2.5 shadow-[0_10px_28px_rgba(15,23,42,0.09)] backdrop-blur-md">
+        <aside className="pointer-events-auto absolute bottom-4 left-4 z-10 flex flex-col gap-2 rounded-xl border-2 border-zinc-900/85 bg-white/95 px-3.5 py-2.5 shadow-[0_8px_24px_rgba(0,0,0,0.08)] backdrop-blur-md">
           {activeModes.sensors && (
-            <div className="flex flex-col gap-1.5 text-xs text-slate-700">
-              <div className="flex items-center gap-2.5">
-                <div className="flex h-3 w-12 overflow-hidden rounded-sm border border-sky-300">
-                  <span className="flex-1 bg-sky-100" />
-                  <span className="flex-1 bg-sky-300" />
-                  <span className="flex-1 bg-sky-500" />
-                  <span className="flex-1 bg-sky-700" />
-                </div>
-                <span className="font-semibold text-slate-800">
-                  Densité par capteur
+            <div className="flex flex-col gap-1.5 text-xs text-zinc-700">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[10px] font-bold tracking-wider text-zinc-500 uppercase">
+                  Capteurs par typologie
+                </span>
+                <span className="text-[10px] text-zinc-400">
+                  cliquer pour filtrer
                 </span>
               </div>
-              <div className="flex items-center gap-2.5">
-                <span className="inline-flex h-4 w-4 items-center justify-center rounded-full border-2 border-sky-600 bg-white">
-                  <span className="h-1.5 w-1.5 rounded-full bg-sky-600" />
-                </span>
-                <span className="font-semibold text-slate-800">
-                  Capteurs (cliquer pour détails)
-                </span>
+              <div className="flex flex-wrap gap-1.5">
+                {SENSOR_CATEGORY_ORDER.map((catId) => {
+                  const meta = SENSOR_CATEGORIES[catId];
+                  const isVisible = visibleCategories[catId];
+                  const count = categoryCounts[catId];
+                  return (
+                    <button
+                      key={catId}
+                      type="button"
+                      title={meta.description}
+                      onClick={() => {
+                        setVisibleCategories((prev) => {
+                          const next = { ...prev, [catId]: !prev[catId] };
+                          if (
+                            selectedSensorId !== null &&
+                            !next[catId] &&
+                            data?.sensors.find(
+                              (s) => s.location_id === selectedSensorId
+                            )?.category === catId
+                          ) {
+                            setSelectedSensorId(null);
+                          }
+                          return next;
+                        });
+                      }}
+                      className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-2 py-0.5 text-[11px] font-semibold transition ${
+                        isVisible
+                          ? meta.badgeClass
+                          : "border-zinc-200 bg-zinc-50 text-zinc-400 line-through opacity-60"
+                      }`}
+                    >
+                      <span
+                        className={`h-2 w-2 rounded-full ${
+                          isVisible ? meta.dotClass : "bg-zinc-300"
+                        }`}
+                      />
+                      <span>{meta.label}</span>
+                      <span className="font-mono text-[10px] opacity-75">
+                        {count}
+                      </span>
+                    </button>
+                  );
+                })}
               </div>
             </div>
           )}
 
           {activeModes.heatmap && (
-            <div className="flex flex-col gap-1 text-xs text-slate-700">
-              <span className="font-semibold text-slate-800">
+            <div className="flex flex-col gap-1 text-xs text-zinc-700">
+              <span className="font-semibold text-zinc-900">
                 Affluence sur les rues (nuances de gris)
               </span>
               <div className="flex items-center gap-2">
-                <span className="font-mono text-[10px] text-slate-500">
+                <span className="font-mono text-[10px] text-zinc-500">
                   Calme
                 </span>
-                <div className="h-2.5 w-28 rounded-full border border-slate-300 bg-gradient-to-r from-zinc-200 via-zinc-500 to-zinc-950" />
-                <span className="font-mono text-[10px] font-semibold text-slate-900">
+                <div className="h-2.5 w-28 rounded-full border border-zinc-300 bg-gradient-to-r from-zinc-200 via-zinc-500 to-zinc-950" />
+                <span className="font-mono text-[10px] font-semibold text-zinc-900">
                   Dense
                 </span>
               </div>
@@ -1171,11 +1470,11 @@ export default function MelbournePedestrianMap() {
           )}
 
           {activeModes.people && (
-            <div className="flex items-center gap-2.5 text-xs text-slate-700">
-              <span className="inline-flex h-4 w-4 items-center justify-center rounded-full bg-teal-600 text-[10px] font-bold text-white">
+            <div className="flex items-center gap-2.5 text-xs text-zinc-700">
+              <span className="inline-flex h-4 w-4 items-center justify-center rounded-full bg-zinc-900 text-[10px] font-bold text-white">
                 •
               </span>
-              <span className="font-semibold text-slate-800">
+              <span className="font-semibold text-zinc-900">
                 Piétons animés (
                 {peopleDensityPercent === 100 ? "1:1" : `${peopleDensityPercent}%`})
               </span>
@@ -1184,21 +1483,22 @@ export default function MelbournePedestrianMap() {
         </aside>
       )}
 
-      {/* Bottom-Right: Reset Camera */}
-      <div className="pointer-events-none absolute right-14 bottom-4 z-10 flex items-end gap-2">
+      {/* Bottom-Right: Solar Position HUD (3D) + Reset Camera */}
+      <div className="pointer-events-none absolute right-14 bottom-4 z-10 flex flex-col items-end gap-2">
+        {isClient && is3DEnabled && <SolarIndicator solar={solarPosition} />}
         <button
           type="button"
           onClick={handleResetView}
-          title="Recentrer sur Melbourne CBD"
-          className="pointer-events-auto inline-flex items-center gap-1.5 rounded-xl border border-slate-300/90 bg-white/94 px-3 py-2 text-xs font-semibold text-slate-800 shadow-[0_8px_20px_rgba(15,23,42,0.08)] backdrop-blur-md transition hover:border-teal-600 hover:bg-teal-600 hover:text-white cursor-pointer"
+          title={cityCfg.resetTitle}
+          className="pointer-events-auto inline-flex items-center gap-1.5 rounded-xl border-2 border-zinc-900/85 bg-white/95 px-3 py-2 text-xs font-semibold text-zinc-900 shadow-[0_8px_24px_rgba(0,0,0,0.08)] backdrop-blur-md transition hover:bg-zinc-900 hover:text-white cursor-pointer"
         >
           <Compass className="h-3.5 w-3.5" />
-          <span>{is3DEnabled ? "Vue CBD 3D" : "Vue CBD 2D"}</span>
+          <span>{is3DEnabled ? cityCfg.viewLabel3D : cityCfg.viewLabel2D}</span>
         </button>
       </div>
 
       {error && (
-        <div className="pointer-events-auto absolute bottom-16 left-1/2 z-20 -translate-x-1/2 rounded-lg border-2 border-red-300 bg-white/95 px-3.5 py-2 text-xs font-medium text-red-700 shadow-md">
+        <div className="pointer-events-auto absolute bottom-16 left-1/2 z-20 -translate-x-1/2 rounded-xl border-2 border-zinc-900 bg-white/95 px-3.5 py-2 text-xs font-medium text-red-700 shadow-[0_8px_24px_rgba(0,0,0,0.08)]">
           {error}
         </div>
       )}
@@ -1206,19 +1506,19 @@ export default function MelbournePedestrianMap() {
       {/* Subtle initial loading overlay until first 3D + DB render */}
       <div
         aria-hidden={!showInitialOverlay}
-        className={`absolute inset-0 z-30 flex items-center justify-center bg-[#f3f1eb]/95 backdrop-blur-sm transition-opacity duration-500 ${
+        className={`absolute inset-0 z-30 flex items-center justify-center bg-[#f4f4f5]/95 backdrop-blur-sm transition-opacity duration-500 ${
           showInitialOverlay
             ? "opacity-100 pointer-events-auto"
             : "opacity-0 pointer-events-none"
         }`}
       >
-        <div className="flex flex-col items-center gap-3 rounded-2xl border border-slate-300 bg-white px-6 py-5 shadow-[0_14px_34px_rgba(15,23,42,0.1)]">
-          <Loader2 className="h-6 w-6 animate-spin text-teal-600" />
+        <div className="flex flex-col items-center gap-3 rounded-xl border-2 border-zinc-900/85 bg-white px-6 py-5 shadow-[0_8px_24px_rgba(0,0,0,0.08)]">
+          <Loader2 className="h-6 w-6 animate-spin text-zinc-900" />
           <div className="text-center">
-            <p className="text-xs font-bold tracking-wider text-slate-900 uppercase">
-              Melbourne — Maquette 3D
+            <p className="text-xs font-bold tracking-wider text-zinc-900 uppercase">
+              {cityCfg.name} — Maquette 3D
             </p>
-            <p className="mt-0.5 text-xs text-slate-500">
+            <p className="mt-0.5 text-xs text-zinc-500">
               Chargement des bâtiments 3D et des capteurs…
             </p>
           </div>

@@ -1,4 +1,12 @@
+import {
+  CITY_ORDER,
+  CITIES,
+  DEFAULT_CITY_ID,
+  type CityAvailability,
+  type CityId,
+} from "@/lib/cities";
 import { getDbPool } from "@/lib/db";
+import { classifySensorCategory } from "@/lib/sensor-category";
 import type {
   PedestrianMapResponse,
   PedestrianMetaResponse,
@@ -19,14 +27,94 @@ interface DateBuckets {
   eventLabel: string;
 }
 
-let cachedBuckets: { data: DateBuckets; expiresAt: number } | null = null;
-let cachedMeta: { data: PedestrianMetaResponse; expiresAt: number } | null =
-  null;
+const cachedBuckets = new Map<CityId, { data: DateBuckets; expiresAt: number }>();
+const cachedMeta = new Map<
+  CityId,
+  { data: PedestrianMetaResponse; expiresAt: number }
+>();
 
-export async function getPedestrianMetaFromDb(): Promise<PedestrianMetaResponse> {
+export async function getCitiesAvailabilityFromDb(): Promise<
+  CityAvailability[]
+> {
+  const pool = getDbPool();
+  const countsRes = await pool.query<{
+    city: string;
+    sensors_count: string;
+    rows_count: string;
+    min_date: string | null;
+    max_date: string | null;
+  }>(`
+    SELECT
+      s.city,
+      COUNT(DISTINCT s.location_id)::text AS sensors_count,
+      COALESCE(p.rows_count, 0)::text AS rows_count,
+      p.min_date,
+      p.max_date
+    FROM sensors s
+    LEFT JOIN (
+      SELECT
+        city,
+        COUNT(*) AS rows_count,
+        TO_CHAR(MIN(sensing_date), 'YYYY-MM-DD') AS min_date,
+        TO_CHAR(MAX(sensing_date), 'YYYY-MM-DD') AS max_date
+      FROM pedestrian_counts
+      GROUP BY city
+    ) p ON p.city = s.city
+    GROUP BY s.city, p.rows_count, p.min_date, p.max_date
+  `);
+
+  const countsByCity = new Map(countsRes.rows.map((r) => [r.city, r]));
+
+  const etlByCity = new Map<
+    string,
+    { status: string; finished_at: string | null; warnings: string | null }
+  >();
+  try {
+    const etlRes = await pool.query<{
+      city: string;
+      status: string;
+      finished_at: string | null;
+      warnings: string | null;
+    }>(`
+      SELECT DISTINCT ON (city)
+        city,
+        status,
+        TO_CHAR(COALESCE(finished_at, started_at) AT TIME ZONE 'Europe/Paris', 'YYYY-MM-DD HH24:MI') AS finished_at,
+        warnings
+      FROM etl_runs
+      ORDER BY city, run_id DESC
+    `);
+    for (const row of etlRes.rows) {
+      etlByCity.set(row.city, row);
+    }
+  } catch {
+    // etl_runs table may not exist yet before first ETL migration
+  }
+
+  return CITY_ORDER.map((cityId) => {
+    const cfg = CITIES[cityId];
+    const stats = countsByCity.get(cityId);
+    const etl = etlByCity.get(cityId);
+    return {
+      ...cfg,
+      sensorsCount: Number(stats?.sensors_count ?? 0),
+      rowsCount: Number(stats?.rows_count ?? 0),
+      minDate: stats?.min_date ?? null,
+      maxDate: stats?.max_date ?? null,
+      lastEtlStatus: etl?.status ?? null,
+      lastEtlAt: etl?.finished_at ?? null,
+      lastEtlWarning: etl?.warnings ?? null,
+    };
+  });
+}
+
+export async function getPedestrianMetaFromDb(
+  city: CityId = DEFAULT_CITY_ID
+): Promise<PedestrianMetaResponse> {
   const now = Date.now();
-  if (cachedMeta && cachedMeta.expiresAt > now) {
-    return cachedMeta.data;
+  const cached = cachedMeta.get(city);
+  if (cached && cached.expiresAt > now) {
+    return cached.data;
   }
 
   const pool = getDbPool();
@@ -37,32 +125,118 @@ export async function getPedestrianMetaFromDb(): Promise<PedestrianMetaResponse>
     `SELECT
        TO_CHAR(MIN(sensing_date), 'YYYY-MM-DD') AS min_date,
        TO_CHAR(MAX(sensing_date), 'YYYY-MM-DD') AS max_date
-     FROM pedestrian_counts`
+     FROM pedestrian_counts
+     WHERE city = $1`,
+    [city]
   );
 
-  const minDate = res.rows[0]?.min_date ?? "2009-05-01";
-  const maxDate = res.rows[0]?.max_date ?? "2026-12-12";
+  const rawMin = res.rows[0]?.min_date;
+  const rawMax = res.rows[0]?.max_date;
+  const hasData = Boolean(rawMin && rawMax);
+
+  const today = new Date().toISOString().slice(0, 10);
+  const minDate = rawMin ?? today;
+  const maxDate = rawMax ?? today;
   const minMs = new Date(`${minDate}T00:00:00Z`).getTime();
   const maxMs = new Date(`${maxDate}T00:00:00Z`).getTime();
-  const totalDays =
-    Number.isFinite(minMs) && Number.isFinite(maxMs)
-      ? Math.max(1, Math.round((maxMs - minMs) / 86_400_000) + 1)
-      : 1;
+  const totalDays = hasData && Number.isFinite(minMs) && Number.isFinite(maxMs)
+    ? Math.max(1, Math.round((maxMs - minMs) / 86_400_000) + 1)
+    : 0;
 
-  const data: PedestrianMetaResponse = { minDate, maxDate, totalDays };
-  cachedMeta = { data, expiresAt: now + 10 * 60 * 1000 };
+  let defaultDate = maxDate;
+  let defaultHour = 14;
+  let focusSensor: PedestrianMetaResponse["focusSensor"] = null;
+
+  if (hasData) {
+    // Choisir le jour complet le plus récent (>= 12h mesurées) ou sinon le dernier jour connu
+    const fullDayRes = await pool.query<{ day: string }>(
+      `SELECT TO_CHAR(sensing_date, 'YYYY-MM-DD') AS day
+       FROM pedestrian_counts
+       WHERE city = $1
+         AND sensing_date >= ($2::date - INTERVAL '14 days')
+       GROUP BY sensing_date
+       HAVING COUNT(DISTINCT hourday) >= 12
+       ORDER BY sensing_date DESC
+       LIMIT 1`,
+      [city, maxDate]
+    );
+    defaultDate = fullDayRes.rows[0]?.day ?? maxDate;
+
+    // Choisir 14h si des données existent à 14h ce jour-là, sinon l'heure la plus fréquentée
+    const hourRes = await pool.query<{ hourday: number; total: string }>(
+      `SELECT hourday::int AS hourday, SUM(pedestriancount)::text AS total
+       FROM pedestrian_counts
+       WHERE city = $1 AND sensing_date = $2::date
+       GROUP BY hourday
+       ORDER BY (hourday = 14) DESC, SUM(pedestriancount) DESC
+       LIMIT 1`,
+      [city, defaultDate]
+    );
+    if (hourRes.rows[0]) {
+      defaultHour = Number(hourRes.rows[0].hourday);
+    }
+
+    // Choisir le capteur le plus actif sur ce jour & cette heure (avec coordonnées valides)
+    const sensorRes = await pool.query<{
+      location_id: number;
+      sensor_name: string;
+      lat: number;
+      lon: number;
+    }>(
+      `SELECT
+         p.location_id,
+         COALESCE(s.sensor_name, p.sensor_name, 'Capteur #' || p.location_id) AS sensor_name,
+         COALESCE(s.latitude, p.latitude) AS lat,
+         COALESCE(s.longitude, p.longitude) AS lon
+       FROM pedestrian_counts p
+       LEFT JOIN sensors s ON s.location_id = p.location_id
+       WHERE p.city = $1
+         AND p.sensing_date = $2::date
+         AND p.hourday = $3
+         AND COALESCE(s.latitude, p.latitude) IS NOT NULL
+         AND COALESCE(s.longitude, p.longitude) IS NOT NULL
+       ORDER BY p.pedestriancount DESC
+       LIMIT 1`,
+      [city, defaultDate, defaultHour]
+    );
+    if (sensorRes.rows[0]) {
+      const r = sensorRes.rows[0];
+      focusSensor = {
+        location_id: r.location_id,
+        sensor_name: r.sensor_name,
+        lat: Number(r.lat),
+        lon: Number(r.lon),
+      };
+    }
+  }
+
+  const data: PedestrianMetaResponse = {
+    city,
+    hasData,
+    minDate,
+    maxDate,
+    totalDays,
+    defaultDate,
+    defaultHour,
+    focusSensor,
+  };
+  cachedMeta.set(city, { data, expiresAt: now + 10 * 60 * 1000 });
   return data;
 }
 
-async function getDateBuckets(): Promise<DateBuckets> {
+async function getDateBuckets(city: CityId): Promise<DateBuckets> {
   const now = Date.now();
-  if (cachedBuckets && cachedBuckets.expiresAt > now) {
-    return cachedBuckets.data;
+  const cached = cachedBuckets.get(city);
+  if (cached && cached.expiresAt > now) {
+    return cached.data;
   }
 
   const pool = getDbPool();
   const maxRes = await pool.query<{ max_date: string | null }>(
-    `SELECT TO_CHAR(MAX(sensing_date), 'YYYY-MM-DD') AS max_date FROM pedestrian_counts`
+    `SELECT TO_CHAR(MAX(sensing_date), 'YYYY-MM-DD') AS max_date
+     FROM pedestrian_counts
+     WHERE city = $1`,
+    [city]
   );
   const maxDate = maxRes.rows[0]?.max_date;
 
@@ -86,11 +260,12 @@ async function getDateBuckets(): Promise<DateBuckets> {
        EXTRACT(ISODOW FROM sensing_date)::int AS isodow,
        SUM(pedestriancount)::text AS day_total
      FROM pedestrian_counts
-     WHERE sensing_date >= ($1::date - INTERVAL '27 days')
+     WHERE city = $2
+       AND sensing_date >= ($1::date - INTERVAL '27 days')
        AND sensing_date <= $1::date
      GROUP BY sensing_date
      ORDER BY sensing_date DESC`,
-    [maxDate]
+    [maxDate, city]
   );
 
   const allDays = daysRes.rows.map((r) => r.day);
@@ -121,7 +296,7 @@ async function getDateBuckets(): Promise<DateBuckets> {
     eventLabel: peakDay ? `Pic d'affluence (${peakDay})` : "Événement",
   };
 
-  cachedBuckets = { data, expiresAt: now + 10 * 60 * 1000 };
+  cachedBuckets.set(city, { data, expiresAt: now + 10 * 60 * 1000 });
   return data;
 }
 
@@ -138,6 +313,8 @@ interface QueryRow {
   direction1_count: number;
   direction2_count: number;
   baseline_count: number;
+  avg_weekday: number | null;
+  avg_weekend: number | null;
 }
 
 const PERIOD_LABELS: Record<PeriodMode, string> = {
@@ -168,6 +345,7 @@ function mapRowsToSensors(
       direction_2: row.direction_2,
       lat: row.lat,
       lon: row.lon,
+      category: classifySensorCategory(row.avg_weekday, row.avg_weekend),
       count: row.count,
       direction1Count: row.direction1_count,
       direction2Count: row.direction2_count,
@@ -191,7 +369,8 @@ function formatDateLabelFr(dateStr: string): string {
 
 export async function getPedestrianMapDataByDateFromDb(
   date: string,
-  hour: number
+  hour: number,
+  city: CityId = DEFAULT_CITY_ID
 ): Promise<PedestrianMapResponse> {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
     throw new Error(`Date invalide: ${date}`);
@@ -211,7 +390,8 @@ export async function getPedestrianMapDataByDateFromDb(
            MAX(longitude) AS pc_lon,
            MAX(sensor_name) AS pc_name
          FROM pedestrian_counts
-         WHERE sensing_date = $1::date
+         WHERE city = $3
+           AND sensing_date = $1::date
            AND hourday = $2
          GROUP BY location_id
        ),
@@ -220,7 +400,8 @@ export async function getPedestrianMapDataByDateFromDb(
            location_id,
            ROUND(AVG(pedestriancount))::int AS baseline_count
          FROM pedestrian_counts
-         WHERE sensing_date >= ($1::date - INTERVAL '28 days')
+         WHERE city = $3
+           AND sensing_date >= ($1::date - INTERVAL '28 days')
            AND sensing_date < $1::date
            AND hourday = $2
          GROUP BY location_id
@@ -237,22 +418,25 @@ export async function getPedestrianMapDataByDateFromDb(
          d.count,
          d.direction1_count,
          d.direction2_count,
-         COALESCE(b.baseline_count, d.count) AS baseline_count
+         COALESCE(b.baseline_count, d.count) AS baseline_count,
+         ms.avg_weekday,
+         ms.avg_weekend
        FROM (
          SELECT *, pc_lat AS p_lat, pc_lon AS p_lon FROM day_agg
        ) d
        LEFT JOIN sensors s ON s.location_id = d.location_id
        LEFT JOIN baseline_agg b ON b.location_id = d.location_id
+       LEFT JOIN mv_sensor_summary ms ON ms.location_id = d.location_id
        WHERE COALESCE(s.latitude, d.p_lat) IS NOT NULL
          AND COALESCE(s.longitude, d.p_lon) IS NOT NULL
        ORDER BY d.count DESC`,
-      [date, clampedHour]
+      [date, clampedHour, city]
     ),
     pool.query<{ max_hour: number | null }>(
       `SELECT MAX(hourday)::int AS max_hour
        FROM pedestrian_counts
-       WHERE sensing_date = $1::date`,
-      [date]
+       WHERE city = $2 AND sensing_date = $1::date`,
+      [date, city]
     ),
   ]);
 
@@ -291,16 +475,115 @@ interface SeriesRawRow {
   direction1_count: number;
   direction2_count: number;
   baseline_count: number;
+  avg_weekday: number | null;
+  avg_weekend: number | null;
+}
+
+function formatMonthLabelFr(ymStr: string): string {
+  const dt = new Date(`${ymStr}-15T12:00:00Z`);
+  return new Intl.DateTimeFormat("fr-FR", {
+    month: "short",
+    year: "numeric",
+    timeZone: "UTC",
+  }).format(dt);
+}
+
+export async function getPedestrianMapDataByMonthFromDb(
+  month: string,
+  hour: number,
+  city: CityId = DEFAULT_CITY_ID
+): Promise<PedestrianMapResponse> {
+  if (!/^\d{4}-\d{2}$/.test(month)) {
+    throw new Error(`Mois invalide: ${month}`);
+  }
+  const clampedHour = Math.max(0, Math.min(23, Math.floor(hour)));
+  const startDate = `${month}-01`;
+  const yearStart = `${month.slice(0, 4)}-01-01`;
+  const pool = getDbPool();
+
+  const result = await pool.query<QueryRow>(
+    `WITH month_agg AS (
+       SELECT
+         location_id,
+         ROUND(AVG(pedestriancount))::int AS count,
+         ROUND(AVG(COALESCE(direction_1, 0)))::int AS direction1_count,
+         ROUND(AVG(COALESCE(direction_2, 0)))::int AS direction2_count,
+         MAX(latitude) AS pc_lat,
+         MAX(longitude) AS pc_lon,
+         MAX(sensor_name) AS pc_name
+       FROM pedestrian_counts
+       WHERE city = $4
+         AND sensing_date >= $1::date
+         AND sensing_date < ($1::date + INTERVAL '1 month')
+         AND hourday = $2
+       GROUP BY location_id
+     ),
+     baseline_agg AS (
+       SELECT
+         location_id,
+         ROUND(AVG(pedestriancount))::int AS baseline_count
+       FROM pedestrian_counts
+       WHERE city = $4
+         AND sensing_date >= $3::date
+         AND sensing_date < ($3::date + INTERVAL '1 year')
+         AND hourday = $2
+       GROUP BY location_id
+     )
+     SELECT
+       m.location_id,
+       COALESCE(s.sensor_name, m.pc_name, 'Capteur #' || m.location_id) AS sensor_name,
+       COALESCE(s.sensor_description, s.sensor_name, m.pc_name, 'Capteur #' || m.location_id) AS sensor_description,
+       COALESCE(s.status, 'A') AS status,
+       s.direction_1,
+       s.direction_2,
+       COALESCE(s.latitude, m.pc_lat) AS lat,
+       COALESCE(s.longitude, m.pc_lon) AS lon,
+       m.count,
+       m.direction1_count,
+       m.direction2_count,
+       COALESCE(b.baseline_count, m.count) AS baseline_count,
+       ms.avg_weekday,
+       ms.avg_weekend
+     FROM month_agg m
+     LEFT JOIN sensors s ON s.location_id = m.location_id
+     LEFT JOIN baseline_agg b ON b.location_id = m.location_id
+     LEFT JOIN mv_sensor_summary ms ON ms.location_id = m.location_id
+     WHERE COALESCE(s.latitude, m.pc_lat) IS NOT NULL
+       AND COALESCE(s.longitude, m.pc_lon) IS NOT NULL
+     ORDER BY m.count DESC`,
+    [startDate, clampedHour, yearStart, city]
+  );
+
+  const sensors = mapRowsToSensors(result.rows, true);
+  const totalCount = sensors.reduce((sum, s) => sum + s.count, 0);
+  const maxSensorCount = sensors[0]?.count ?? 0;
+
+  return {
+    hour: clampedHour,
+    maxHour: 23,
+    period: "friday",
+    periodLabel: formatMonthLabelFr(month),
+    date: `${month}-01`,
+    referenceDates: [startDate],
+    totalCount,
+    activeSensors: sensors.length,
+    maxSensorCount,
+    sensors,
+    updatedAt: new Date().toISOString(),
+  };
 }
 
 export async function getPedestrianSeriesFromDb(params: {
   mode: PlaybackMode;
+  city?: CityId;
   date?: string;
   month?: string;
+  year?: number;
   hour?: number;
 }): Promise<PedestrianSeriesResponse> {
   const pool = getDbPool();
   const { mode } = params;
+  const city = params.city ?? DEFAULT_CITY_ID;
 
   if (mode === "hourly") {
     const date =
@@ -321,7 +604,8 @@ export async function getPedestrianSeriesFromDb(params: {
            MAX(longitude) AS pc_lon,
            MAX(sensor_name) AS pc_name
          FROM pedestrian_counts
-         WHERE sensing_date = $1::date
+         WHERE city = $2
+           AND sensing_date = $1::date
          GROUP BY sensing_date, hourday, location_id
        ),
        baseline_rows AS (
@@ -330,7 +614,8 @@ export async function getPedestrianSeriesFromDb(params: {
            location_id,
            ROUND(AVG(pedestriancount))::int AS baseline_count
          FROM pedestrian_counts
-         WHERE sensing_date >= ($1::date - INTERVAL '28 days')
+         WHERE city = $2
+           AND sensing_date >= ($1::date - INTERVAL '28 days')
            AND sensing_date < $1::date
          GROUP BY hourday, location_id
        )
@@ -348,18 +633,92 @@ export async function getPedestrianSeriesFromDb(params: {
          d.count,
          d.direction1_count,
          d.direction2_count,
-         COALESCE(b.baseline_count, d.count) AS baseline_count
+         COALESCE(b.baseline_count, d.count) AS baseline_count,
+         ms.avg_weekday,
+         ms.avg_weekend
        FROM day_rows d
        LEFT JOIN sensors s ON s.location_id = d.location_id
        LEFT JOIN baseline_rows b
          ON b.location_id = d.location_id AND b.hourday = d.hourday
+       LEFT JOIN mv_sensor_summary ms ON ms.location_id = d.location_id
        WHERE COALESCE(s.latitude, d.pc_lat) IS NOT NULL
          AND COALESCE(s.longitude, d.pc_lon) IS NOT NULL
        ORDER BY d.hourday ASC, d.count DESC`,
-      [date]
+      [date, city]
     );
 
     return buildSeriesResponse("hourly", res.rows);
+  }
+
+  if (mode === "yearly") {
+    const yearNum = Math.max(
+      2009,
+      Math.min(2026, Math.floor(params.year ?? 2026))
+    );
+    const clampedHour = Math.max(
+      0,
+      Math.min(23, Math.floor(params.hour ?? 14))
+    );
+    const yearStart = `${yearNum}-01-01`;
+
+    const res = await pool.query<SeriesRawRow>(
+      `WITH ym_rows AS (
+         SELECT
+           TO_CHAR(sensing_date, 'YYYY-MM') || '-01' AS day,
+           $2::int AS hourday,
+           location_id,
+           ROUND(AVG(pedestriancount))::int AS count,
+           ROUND(AVG(COALESCE(direction_1, 0)))::int AS direction1_count,
+           ROUND(AVG(COALESCE(direction_2, 0)))::int AS direction2_count,
+           MAX(latitude) AS pc_lat,
+           MAX(longitude) AS pc_lon,
+           MAX(sensor_name) AS pc_name
+         FROM pedestrian_counts
+         WHERE city = $3
+           AND sensing_date >= $1::date
+           AND sensing_date < ($1::date + INTERVAL '1 year')
+           AND hourday = $2
+         GROUP BY TO_CHAR(sensing_date, 'YYYY-MM'), location_id
+       ),
+       baseline_rows AS (
+         SELECT
+           location_id,
+           ROUND(AVG(pedestriancount))::int AS baseline_count
+         FROM pedestrian_counts
+         WHERE city = $3
+           AND sensing_date >= $1::date
+           AND sensing_date < ($1::date + INTERVAL '1 year')
+           AND hourday = $2
+         GROUP BY location_id
+       )
+       SELECT
+         y.day,
+         y.hourday,
+         y.location_id,
+         COALESCE(s.sensor_name, y.pc_name, 'Capteur #' || y.location_id) AS sensor_name,
+         COALESCE(s.sensor_description, s.sensor_name, y.pc_name, 'Capteur #' || y.location_id) AS sensor_description,
+         COALESCE(s.status, 'A') AS status,
+         s.direction_1,
+         s.direction_2,
+         COALESCE(s.latitude, y.pc_lat) AS lat,
+         COALESCE(s.longitude, y.pc_lon) AS lon,
+         y.count,
+         y.direction1_count,
+         y.direction2_count,
+         COALESCE(b.baseline_count, y.count) AS baseline_count,
+         ms.avg_weekday,
+         ms.avg_weekend
+       FROM ym_rows y
+       LEFT JOIN sensors s ON s.location_id = y.location_id
+       LEFT JOIN baseline_rows b ON b.location_id = y.location_id
+       LEFT JOIN mv_sensor_summary ms ON ms.location_id = y.location_id
+       WHERE COALESCE(s.latitude, y.pc_lat) IS NOT NULL
+         AND COALESCE(s.longitude, y.pc_lon) IS NOT NULL
+       ORDER BY y.day ASC, y.count DESC`,
+      [yearStart, clampedHour, city]
+    );
+
+    return buildSeriesResponse("yearly", res.rows);
   }
 
   // Daily mode over 1 month at fixed hour
@@ -383,7 +742,8 @@ export async function getPedestrianSeriesFromDb(params: {
          MAX(longitude) AS pc_lon,
          MAX(sensor_name) AS pc_name
        FROM pedestrian_counts
-       WHERE sensing_date >= $1::date
+       WHERE city = $3
+         AND sensing_date >= $1::date
          AND sensing_date < ($1::date + INTERVAL '1 month')
          AND hourday = $2
        GROUP BY sensing_date, hourday, location_id
@@ -393,7 +753,8 @@ export async function getPedestrianSeriesFromDb(params: {
          location_id,
          ROUND(AVG(pedestriancount))::int AS baseline_count
        FROM pedestrian_counts
-       WHERE sensing_date >= ($1::date - INTERVAL '28 days')
+       WHERE city = $3
+         AND sensing_date >= ($1::date - INTERVAL '28 days')
          AND sensing_date < ($1::date + INTERVAL '1 month')
          AND hourday = $2
        GROUP BY location_id
@@ -412,14 +773,17 @@ export async function getPedestrianSeriesFromDb(params: {
        m.count,
        m.direction1_count,
        m.direction2_count,
-       COALESCE(b.baseline_count, m.count) AS baseline_count
+       COALESCE(b.baseline_count, m.count) AS baseline_count,
+       ms.avg_weekday,
+       ms.avg_weekend
      FROM month_rows m
      LEFT JOIN sensors s ON s.location_id = m.location_id
      LEFT JOIN baseline_rows b ON b.location_id = m.location_id
+     LEFT JOIN mv_sensor_summary ms ON ms.location_id = m.location_id
      WHERE COALESCE(s.latitude, m.pc_lat) IS NOT NULL
        AND COALESCE(s.longitude, m.pc_lon) IS NOT NULL
      ORDER BY m.day ASC, m.count DESC`,
-    [startDate, clampedHour]
+    [startDate, clampedHour, city]
   );
 
   return buildSeriesResponse("daily", res.rows);
@@ -454,10 +818,16 @@ function buildSeriesResponse(
         direction_2: row.direction_2,
         lat: row.lat,
         lon: row.lon,
+        category: classifySensorCategory(row.avg_weekday, row.avg_weekend),
       });
     }
 
-    const key = mode === "hourly" ? `${row.day}_${row.hourday}` : row.day;
+    const key =
+      mode === "hourly"
+        ? `${row.day}_${row.hourday}`
+        : mode === "yearly"
+          ? row.day.slice(0, 7)
+          : row.day;
     let step = stepMap.get(key);
     if (!step) {
       step = {
@@ -490,7 +860,11 @@ function buildSeriesResponse(
       date: s.date,
       hour: s.hour,
       dayOfMonth: s.dayOfMonth,
-      periodLabel: formatDateLabelFr(s.date),
+      monthOfYear: Number(s.date.slice(5, 7)) || 1,
+      periodLabel:
+        mode === "yearly"
+          ? formatMonthLabelFr(s.date.slice(0, 7))
+          : formatDateLabelFr(s.date),
       totalCount: s.totalCount,
       activeSensors: Object.keys(s.counts).length,
       maxSensorCount: s.maxSensorCount,
@@ -507,10 +881,11 @@ function buildSeriesResponse(
 
 export async function getPedestrianMapDataFromDb(
   hour: number,
-  period: PeriodMode
+  period: PeriodMode,
+  city: CityId = DEFAULT_CITY_ID
 ): Promise<PedestrianMapResponse> {
   const clampedHour = Math.max(0, Math.min(23, Math.floor(hour)));
-  const buckets = await getDateBuckets();
+  const buckets = await getDateBuckets(city);
   const targetDates = buckets[period];
   const baselineDates = buckets.weekday;
 
@@ -540,7 +915,8 @@ export async function getPedestrianMapDataFromDb(
          MAX(longitude) AS pc_lon,
          MAX(sensor_name) AS pc_name
        FROM pedestrian_counts
-       WHERE sensing_date = ANY($1::date[])
+       WHERE city = $4
+         AND sensing_date = ANY($1::date[])
          AND hourday = $2
        GROUP BY location_id
      ),
@@ -549,7 +925,8 @@ export async function getPedestrianMapDataFromDb(
          location_id,
          ROUND(AVG(pedestriancount))::int AS baseline_count
        FROM pedestrian_counts
-       WHERE sensing_date = ANY($3::date[])
+       WHERE city = $4
+         AND sensing_date = ANY($3::date[])
          AND hourday = $2
        GROUP BY location_id
      )
@@ -565,14 +942,17 @@ export async function getPedestrianMapDataFromDb(
        p.count,
        p.direction1_count,
        p.direction2_count,
-       COALESCE(b.baseline_count, p.count) AS baseline_count
+       COALESCE(b.baseline_count, p.count) AS baseline_count,
+       ms.avg_weekday,
+       ms.avg_weekend
      FROM period_agg p
      LEFT JOIN sensors s ON s.location_id = p.location_id
      LEFT JOIN baseline_agg b ON b.location_id = p.location_id
+     LEFT JOIN mv_sensor_summary ms ON ms.location_id = p.location_id
      WHERE COALESCE(s.latitude, p.pc_lat) IS NOT NULL
        AND COALESCE(s.longitude, p.pc_lon) IS NOT NULL
      ORDER BY p.count DESC`,
-    [targetDates, clampedHour, baselineDates]
+    [targetDates, clampedHour, baselineDates, city]
   );
 
   const sensors = mapRowsToSensors(result.rows, period !== "weekday");

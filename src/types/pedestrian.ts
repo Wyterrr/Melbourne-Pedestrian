@@ -1,10 +1,15 @@
+import type { CityId } from "@/lib/cities";
+import type { SensorCategory } from "@/lib/sensor-category";
+
+export type { CityId, SensorCategory };
+
 export type PeriodMode = "weekday" | "friday" | "weekend" | "event";
 
 export type VisualizationMode = "sensors" | "heatmap" | "people";
 
 export type ActiveModes = Record<VisualizationMode, boolean>;
 
-export type PlaybackMode = "hourly" | "daily";
+export type PlaybackMode = "hourly" | "daily" | "yearly";
 
 export interface SensorLocation {
   location_id: number;
@@ -15,6 +20,7 @@ export interface SensorLocation {
   direction_2: string | null;
   lat: number;
   lon: number;
+  category: SensorCategory;
 }
 
 export interface SensorTraffic extends SensorLocation {
@@ -40,10 +46,22 @@ export interface PedestrianMapResponse {
   updatedAt: string;
 }
 
+export interface FocusSensorMeta {
+  location_id: number;
+  sensor_name: string;
+  lat: number;
+  lon: number;
+}
+
 export interface PedestrianMetaResponse {
+  city?: CityId;
+  hasData?: boolean;
   minDate: string;
   maxDate: string;
   totalDays: number;
+  defaultDate?: string;
+  defaultHour?: number;
+  focusSensor?: FocusSensorMeta | null;
 }
 
 export interface SeriesSensorSample {
@@ -58,6 +76,7 @@ export interface PedestrianSeriesStep {
   date: string;
   hour: number;
   dayOfMonth: number;
+  monthOfYear?: number;
   periodLabel: string;
   totalCount: number;
   activeSensors: number;

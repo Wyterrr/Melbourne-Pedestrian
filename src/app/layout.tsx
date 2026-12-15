@@ -16,9 +16,9 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "Melbourne — Fréquentation Piétonne (Interactive)",
+  title: "Fréquentation Piétonne 3D — Melbourne, Lyon & Toulouse",
   description:
-    "Carte interactive 3D monochrome des flux piétons de Melbourne à partir des données ouvertes City of Melbourne.",
+    "Carte interactive 3D monochrome des flux piétons (Melbourne, Lyon, Toulouse) à partir des données ouvertes et du Schéma national des mobilités.",
 };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {

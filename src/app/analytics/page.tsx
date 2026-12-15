@@ -1,12 +1,17 @@
+import { Suspense } from "react";
 import type { Metadata } from "next";
 import MelbourneAnalyticsMap from "@/components/MelbourneAnalyticsMap";
 
 export const metadata: Metadata = {
-  title: "Melbourne — Carte Analytique (2009–2026)",
+  title: "Fréquentation Piétonne — Carte Analytique",
   description:
-    "Exploration analytique du réseau piéton de Melbourne : rebond post-COVID, profils semaine/week-end, flux directionnels et évolution 2009–2026.",
+    "Exploration analytique des réseaux piétons (Melbourne, Lyon, Toulouse) : évolution historique, profils semaine/week-end, flux directionnels et vie nocturne.",
 };
 
 export default function AnalyticsPage() {
-  return <MelbourneAnalyticsMap />;
+  return (
+    <Suspense fallback={null}>
+      <MelbourneAnalyticsMap />
+    </Suspense>
+  );
 }

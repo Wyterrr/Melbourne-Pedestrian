@@ -15,6 +15,7 @@ const CBD_SENSORS: SensorLocation[] = [
     direction_2: "West",
     lat: -37.813494,
     lon: 144.965153,
+    category: "other",
   },
   {
     location_id: 4,
@@ -25,6 +26,7 @@ const CBD_SENSORS: SensorLocation[] = [
     direction_2: "South",
     lat: -37.81488,
     lon: 144.966088,
+    category: "other",
   },
   {
     location_id: 41,
@@ -35,6 +37,7 @@ const CBD_SENSORS: SensorLocation[] = [
     direction_2: "South",
     lat: -37.817946,
     lon: 144.967123,
+    category: "office",
   },
   {
     location_id: 3,
@@ -45,6 +48,7 @@ const CBD_SENSORS: SensorLocation[] = [
     direction_2: "South",
     lat: -37.811015,
     lon: 144.964295,
+    category: "other",
   },
   {
     location_id: 5,
@@ -55,6 +59,7 @@ const CBD_SENSORS: SensorLocation[] = [
     direction_2: "South",
     lat: -37.818742,
     lon: 144.967877,
+    category: "leisure",
   },
   {
     location_id: 35,
@@ -65,6 +70,7 @@ const CBD_SENSORS: SensorLocation[] = [
     direction_2: "West",
     lat: -37.820178,
     lon: 144.965089,
+    category: "leisure",
   },
   {
     location_id: 69,
@@ -75,6 +81,7 @@ const CBD_SENSORS: SensorLocation[] = [
     direction_2: "West",
     lat: -37.816872,
     lon: 144.965591,
+    category: "office",
   },
   {
     location_id: 136,
@@ -85,6 +92,7 @@ const CBD_SENSORS: SensorLocation[] = [
     direction_2: "West",
     lat: -37.818414,
     lon: 144.973579,
+    category: "leisure",
   },
   {
     location_id: 66,
@@ -95,6 +103,7 @@ const CBD_SENSORS: SensorLocation[] = [
     direction_2: "West",
     lat: -37.810578,
     lon: 144.964443,
+    category: "leisure",
   },
   {
     location_id: 184,
@@ -105,6 +114,7 @@ const CBD_SENSORS: SensorLocation[] = [
     direction_2: "South",
     lat: -37.815654,
     lon: 144.963974,
+    category: "office",
   },
   {
     location_id: 22,
@@ -115,6 +125,7 @@ const CBD_SENSORS: SensorLocation[] = [
     direction_2: "West",
     lat: -37.815295,
     lon: 144.964962,
+    category: "office",
   },
   {
     location_id: 18,
@@ -125,6 +136,7 @@ const CBD_SENSORS: SensorLocation[] = [
     direction_2: "West",
     lat: -37.811857,
     lon: 144.968097,
+    category: "leisure",
   },
   {
     location_id: 11,
@@ -135,6 +147,7 @@ const CBD_SENSORS: SensorLocation[] = [
     direction_2: "South",
     lat: -37.809889,
     lon: 144.964695,
+    category: "other",
   },
   {
     location_id: 29,
@@ -145,6 +158,7 @@ const CBD_SENSORS: SensorLocation[] = [
     direction_2: "South",
     lat: -37.813982,
     lon: 144.963175,
+    category: "office",
   },
   {
     location_id: 45,
@@ -155,6 +169,7 @@ const CBD_SENSORS: SensorLocation[] = [
     direction_2: "South",
     lat: -37.814346,
     lon: 144.968716,
+    category: "office",
   },
 ];
 

@@ -4,6 +4,7 @@ import { VectorTile } from "@mapbox/vector-tile";
 import * as THREE from "three";
 import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
 import { MELBOURNE_CBD_VIEW } from "@/lib/map-style";
+import type { SolarPosition } from "@/lib/solar";
 
 const TILE_JSON_URL = "https://tiles.openfreemap.org/planet";
 const SOURCE_ZOOM = 14;
@@ -13,8 +14,11 @@ const MAX_TREES = 400;
 const SENSOR_RADIUS_METERS = 1050;
 const SENSOR_RADIUS_SQ = SENSOR_RADIUS_METERS * SENSOR_RADIUS_METERS;
 const METERS_PER_DEG_LAT = 111_320;
-const METERS_PER_DEG_LON = 111_320 * 0.79; // cos(-37.81 deg) for Melbourne
 const ROAD_CLEARANCE_METERS_SQ = 3.5 * 3.5;
+
+function metersPerDegLon(lat: number): number {
+  return METERS_PER_DEG_LAT * Math.max(0.2, Math.cos((lat * Math.PI) / 180));
+}
 const ROAD_CLASSES_FOR_CLEARANCE = new Set([
   "primary",
   "secondary",
@@ -65,9 +69,10 @@ function pointToSegmentDistSqMeters(
   a: number[],
   b: number[]
 ): number {
-  const px = (lon - a[0]) * METERS_PER_DEG_LON;
+  const mLon = metersPerDegLon(lat);
+  const px = (lon - a[0]) * mLon;
   const py = (lat - a[1]) * METERS_PER_DEG_LAT;
-  const vx = (b[0] - a[0]) * METERS_PER_DEG_LON;
+  const vx = (b[0] - a[0]) * mLon;
   const vy = (b[1] - a[1]) * METERS_PER_DEG_LAT;
   const lenSq = vx * vx + vy * vy;
   if (lenSq <= 1e-6) return px * px + py * py;
@@ -79,11 +84,12 @@ function pointToSegmentDistSqMeters(
 
 function ringAreaApproxSqMeters(ring: number[][]): number {
   if (ring.length < 3) return 0;
+  const mLon = metersPerDegLon(ring[0][1]);
   let area = 0;
   for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
-    const xi = ring[i][0] * METERS_PER_DEG_LON;
+    const xi = ring[i][0] * mLon;
     const yi = ring[i][1] * METERS_PER_DEG_LAT;
-    const xj = ring[j][0] * METERS_PER_DEG_LON;
+    const xj = ring[j][0] * mLon;
     const yj = ring[j][1] * METERS_PER_DEG_LAT;
     area += xj * yi - xi * yj;
   }
@@ -117,33 +123,115 @@ function latToTileY(lat: number, z: number): number {
   return Math.floor(y * (1 << z));
 }
 
-export function createCartoonBuildingsLayer(): maplibregl.CustomLayerInterface & {
+export function createCartoonBuildingsLayer(
+  initialCenter: [number, number] = MELBOURNE_CBD_VIEW.center
+): maplibregl.CustomLayerInterface & {
   syncBuildings: (map: maplibregl.Map) => void;
   setSensorPoints: (points: SensorPoint[]) => void;
   setEnabled: (enabled: boolean) => void;
+  setOrigin: (center: [number, number]) => void;
+  setSunState: (sun: SolarPosition | null) => void;
 } {
   let renderer: THREE.WebGLRenderer | null = null;
+  let mapRef: maplibregl.Map | null = null;
   const camera = new THREE.Camera();
   const scene = new THREE.Scene();
 
-  const origin = maplibregl.MercatorCoordinate.fromLngLat(
-    MELBOURNE_CBD_VIEW.center,
-    0
-  );
-  const meterScale = origin.meterInMercatorCoordinateUnits();
-  const modelMatrix = new THREE.Matrix4()
+  let originVersion = 0;
+  let originCenter: [number, number] = initialCenter;
+  let origin = maplibregl.MercatorCoordinate.fromLngLat(originCenter, 0);
+  let meterScale = origin.meterInMercatorCoordinateUnits();
+  let modelMatrix = new THREE.Matrix4()
     .makeTranslation(origin.x, origin.y, 0)
     .scale(new THREE.Vector3(meterScale, meterScale, meterScale));
 
-  const hemiLight = new THREE.HemisphereLight(0xffffff, 0xd8dee6, 2.35);
-  const sunLight = new THREE.DirectionalLight(0xfffdf7, 1.35);
+  const hemiLight = new THREE.HemisphereLight(0xffffff, 0xd8dee6, 1.75);
+  const sunLight = new THREE.DirectionalLight(0xfffdf7, 1.65);
   sunLight.position.set(160, -220, 320);
+  sunLight.castShadow = true;
+  sunLight.shadow.mapSize.set(2048, 2048);
+  sunLight.shadow.camera.near = 20;
+  sunLight.shadow.camera.far = 2800;
+  sunLight.shadow.camera.left = -1050;
+  sunLight.shadow.camera.right = 1050;
+  sunLight.shadow.camera.top = 1050;
+  sunLight.shadow.camera.bottom = -1050;
+  sunLight.shadow.bias = -0.0006;
+  sunLight.shadow.normalBias = 0;
   scene.add(hemiLight);
   scene.add(sunLight);
+  scene.add(sunLight.target);
+
+  // Ground shadow catcher (side: DoubleSide obligatoire car l'espace Mercator MapLibre est inversé en Y)
+  const shadowPlaneGeo = new THREE.PlaneGeometry(3200, 3200);
+  const shadowPlaneMat = new THREE.ShadowMaterial({
+    color: 0x0f172a,
+    opacity: 0.36,
+    side: THREE.DoubleSide,
+    depthWrite: false,
+    polygonOffset: true,
+    polygonOffsetFactor: -4,
+    polygonOffsetUnits: -4,
+  });
+  const shadowPlane = new THREE.Mesh(shadowPlaneGeo, shadowPlaneMat);
+  shadowPlane.position.set(0, 0, 0.25);
+  shadowPlane.receiveShadow = true;
+  shadowPlane.frustumCulled = false;
+  shadowPlane.renderOrder = 2;
+  scene.add(shadowPlane);
+
+  // Visible 3D Sun Disc + Soft Radial Corona
+  const sunGroup = new THREE.Group();
+  const sunCoreGeo = new THREE.SphereGeometry(26, 20, 14);
+  const sunCoreMat = new THREE.MeshBasicMaterial({
+    color: 0xfff7d6,
+    fog: false,
+  });
+  const sunCoreMesh = new THREE.Mesh(sunCoreGeo, sunCoreMat);
+  sunCoreMesh.frustumCulled = false;
+  sunGroup.add(sunCoreMesh);
+
+  let sunHaloTex: THREE.CanvasTexture | null = null;
+  if (typeof document !== "undefined") {
+    const canvas = document.createElement("canvas");
+    canvas.width = 128;
+    canvas.height = 128;
+    const ctx = canvas.getContext("2d");
+    if (ctx) {
+      const grad = ctx.createRadialGradient(64, 64, 4, 64, 64, 64);
+      grad.addColorStop(0, "rgba(255, 248, 214, 0.95)");
+      grad.addColorStop(0.28, "rgba(255, 214, 130, 0.55)");
+      grad.addColorStop(0.65, "rgba(255, 178, 92, 0.16)");
+      grad.addColorStop(1, "rgba(255, 160, 70, 0)");
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, 128, 128);
+    }
+    sunHaloTex = new THREE.CanvasTexture(canvas);
+  }
+  const sunHaloMat = new THREE.SpriteMaterial({
+    map: sunHaloTex,
+    color: 0xffdf9e,
+    transparent: true,
+    opacity: 0.9,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    fog: false,
+  });
+  const sunHaloSprite = new THREE.Sprite(sunHaloMat);
+  sunHaloSprite.scale.set(190, 190, 1);
+  sunHaloSprite.frustumCulled = false;
+  sunGroup.add(sunHaloSprite);
+  sunGroup.visible = false;
+  scene.add(sunGroup);
+
+  let currentSunState: SolarPosition | null = null;
+  let camFocusX = 0;
+  let camFocusY = 0;
 
   const whiteMaterial = new THREE.MeshLambertMaterial({
     color: 0xffffff,
     side: THREE.DoubleSide,
+    shadowSide: THREE.DoubleSide,
     polygonOffset: true,
     polygonOffsetFactor: 2,
     polygonOffsetUnits: 2,
@@ -222,21 +310,23 @@ export function createCartoonBuildingsLayer(): maplibregl.CustomLayerInterface &
   }
 
   async function loadZ14Tile(x: number, y: number, map: maplibregl.Map) {
+    const reqOriginVersion = originVersion;
     const tKey = `${SOURCE_ZOOM}/${x}/${y}`;
     if (loadedTileKeys.has(tKey) || loadingTileKeys.has(tKey)) return;
     loadingTileKeys.add(tKey);
 
     try {
       const tpl = await resolveTileTemplate();
-      if (!tpl) return;
+      if (!tpl || reqOriginVersion !== originVersion) return;
       const url = tpl
         .replace("{z}", String(SOURCE_ZOOM))
         .replace("{x}", String(x))
         .replace("{y}", String(y));
 
       const res = await fetch(url);
-      if (!res.ok) return;
+      if (!res.ok || reqOriginVersion !== originVersion) return;
       const buf = await res.arrayBuffer();
+      if (reqOriginVersion !== originVersion) return;
       const tile = new VectorTile(
         new PbfReader(new Uint8Array(buf)) as unknown as ConstructorParameters<
           typeof VectorTile
@@ -368,9 +458,10 @@ export function createCartoonBuildingsLayer(): maplibregl.CustomLayerInterface &
 
   function isWithinSensorRadius(lon: number, lat: number): boolean {
     if (sensorPoints.length === 0) return true;
+    const mLon = metersPerDegLon(lat);
     for (const s of sensorPoints) {
       const dLat = (lat - s.lat) * METERS_PER_DEG_LAT;
-      const dLon = (lon - s.lon) * METERS_PER_DEG_LON;
+      const dLon = (lon - s.lon) * mLon;
       if (dLat * dLat + dLon * dLon <= SENSOR_RADIUS_SQ) {
         return true;
       }
@@ -595,6 +686,11 @@ export function createCartoonBuildingsLayer(): maplibregl.CustomLayerInterface &
     is3DVisible = true;
 
     const center = map.getCenter();
+    const [focusX, focusY] = lngLatToMeters(center.lng, center.lat);
+    camFocusX = focusX;
+    camFocusY = focusY;
+    applySunTransform();
+
     const maxRadiusDeg = Math.max(0.007, 0.014 * Math.pow(2, 15.5 - zoom));
     ensureTilesForBounds(
       center.lng - maxRadiusDeg,
@@ -648,6 +744,8 @@ export function createCartoonBuildingsLayer(): maplibregl.CustomLayerInterface &
 
       if (mergedMeshGeo) {
         mergedBuildingMesh = new THREE.Mesh(mergedMeshGeo, whiteMaterial);
+        mergedBuildingMesh.castShadow = true;
+        mergedBuildingMesh.receiveShadow = true;
         mergedBuildingMesh.renderOrder = 0;
         mergedBuildingMesh.frustumCulled = false;
         scene.add(mergedBuildingMesh);
@@ -685,6 +783,100 @@ export function createCartoonBuildingsLayer(): maplibregl.CustomLayerInterface &
     }
   }
 
+  function applySunTransform() {
+    shadowPlane.position.set(camFocusX, camFocusY, 0.25);
+
+    if (!currentSunState) {
+      sunGroup.visible = false;
+      shadowPlane.visible = false;
+      return;
+    }
+
+    const {
+      directionVector,
+      altitudeDeg,
+      sunColorHex,
+      sunIntensity,
+      ambientSkyHex,
+      ambientGroundHex,
+      ambientIntensity,
+      shadowOpacity,
+    } = currentSunState;
+
+    // Garder la lumière directionnelle légèrement au-dessus de l'horizon pour les ombres rasantes
+    const lightDist = 1100;
+    const clampedLightZ = Math.max(0.08, directionVector.z);
+    sunLight.position.set(
+      camFocusX + directionVector.x * lightDist,
+      camFocusY + directionVector.y * lightDist,
+      clampedLightZ * lightDist
+    );
+    sunLight.target.position.set(camFocusX, camFocusY, 0);
+    sunLight.target.updateMatrixWorld();
+
+    sunLight.color.set(sunColorHex);
+    sunLight.intensity = sunIntensity;
+    sunLight.castShadow = altitudeDeg > -2;
+
+    hemiLight.color.set(ambientSkyHex);
+    hemiLight.groundColor.set(ambientGroundHex);
+    hemiLight.intensity = ambientIntensity;
+
+    shadowPlane.visible = isEnabled && is3DVisible && altitudeDeg > -2;
+    shadowPlaneMat.opacity = shadowOpacity;
+
+    const isNight = currentSunState.phase === "night";
+    whiteMaterial.color.setHex(isNight ? 0x64748b : 0xffffff);
+    edgeMaterial.color.setHex(isNight ? 0x94a3b8 : 0x64748b);
+
+    // Positionner l'astre 3D visible selon le vecteur solaire réel
+    if (isEnabled && is3DVisible && altitudeDeg > -3) {
+      const orbDist = 980;
+      sunGroup.position.set(
+        camFocusX + directionVector.x * orbDist,
+        camFocusY + directionVector.y * orbDist,
+        Math.max(12, directionVector.z * orbDist)
+      );
+      sunCoreMat.color.set(sunColorHex);
+      sunHaloMat.color.set(sunColorHex);
+      sunGroup.visible = true;
+    } else {
+      sunGroup.visible = false;
+    }
+  }
+
+  function setSunState(sun: SolarPosition | null) {
+    currentSunState = sun;
+    applySunTransform();
+  }
+
+  function setOrigin(center: [number, number]) {
+    if (
+      Math.abs(center[0] - originCenter[0]) < 0.05 &&
+      Math.abs(center[1] - originCenter[1]) < 0.05
+    ) {
+      return;
+    }
+    originVersion += 1;
+    originCenter = center;
+    origin = maplibregl.MercatorCoordinate.fromLngLat(center, 0);
+    meterScale = origin.meterInMercatorCoordinateUnits();
+    modelMatrix = new THREE.Matrix4()
+      .makeTranslation(origin.x, origin.y, 0)
+      .scale(new THREE.Vector3(meterScale, meterScale, meterScale));
+    camFocusX = 0;
+    camFocusY = 0;
+    disposeMergedBuildings();
+    trunkInstanced.count = 0;
+    canopyInstanced.count = 0;
+    decodedBuildings.length = 0;
+    seenBuildingKeys.clear();
+    loadedTileKeys.clear();
+    loadingTileKeys.clear();
+    lastViewSignature = "";
+    applySunTransform();
+  }
+
   return {
     id: "cartoon-3d-buildings",
     type: "custom",
@@ -692,18 +884,31 @@ export function createCartoonBuildingsLayer(): maplibregl.CustomLayerInterface &
     syncBuildings,
     setSensorPoints,
     setEnabled,
+    setOrigin,
+    setSunState,
 
     onAdd(map, gl) {
+      mapRef = map;
       renderer = new THREE.WebGLRenderer({
         canvas: map.getCanvas(),
         context: gl,
         antialias: true,
       });
       renderer.autoClear = false;
+      renderer.shadowMap.enabled = true;
+      renderer.shadowMap.type = THREE.PCFShadowMap;
+      applySunTransform();
     },
 
     render(_gl, options) {
       if (!renderer || !is3DVisible || !isEnabled) return;
+      if (mapRef) {
+        const c = mapRef.getCenter();
+        const [fx, fy] = lngLatToMeters(c.lng, c.lat);
+        camFocusX = fx;
+        camFocusY = fy;
+      }
+      applySunTransform();
       const matrix = options.defaultProjectionData.mainMatrix;
       camera.projectionMatrix = new THREE.Matrix4()
         .fromArray(matrix)
@@ -714,6 +919,7 @@ export function createCartoonBuildingsLayer(): maplibregl.CustomLayerInterface &
     },
 
     onRemove() {
+      mapRef = null;
       disposeMergedBuildings();
       whiteMaterial.dispose();
       edgeMaterial.dispose();
@@ -721,6 +927,12 @@ export function createCartoonBuildingsLayer(): maplibregl.CustomLayerInterface &
       trunkMat.dispose();
       canopyGeo.dispose();
       canopyMat.dispose();
+      shadowPlaneGeo.dispose();
+      shadowPlaneMat.dispose();
+      sunCoreGeo.dispose();
+      sunCoreMat.dispose();
+      sunHaloMat.dispose();
+      sunHaloTex?.dispose();
       decodedBuildings.length = 0;
       seenBuildingKeys.clear();
       loadedTileKeys.clear();

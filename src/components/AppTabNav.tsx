@@ -1,8 +1,12 @@
 "use client";
 
+import { useSyncExternalStore } from "react";
 import Link from "next/link";
-import { usePathname } from "next/navigation";
+import { usePathname, useSearchParams } from "next/navigation";
 import { BarChart3, Map } from "lucide-react";
+import { DEFAULT_CITY_ID, resolveCityId } from "@/lib/cities";
+
+const emptySubscribe = () => () => {};
 
 const TABS = [
   { href: "/", label: "Carte 3D", icon: Map },
@@ -11,6 +15,15 @@ const TABS = [
 
 export default function AppTabNav() {
   const pathname = usePathname();
+  const searchParams = useSearchParams();
+  const isClient = useSyncExternalStore(
+    emptySubscribe,
+    () => true,
+    () => false
+  );
+  const city = isClient
+    ? resolveCityId(searchParams.get("city"))
+    : DEFAULT_CITY_ID;
 
   return (
     <nav
@@ -20,10 +33,12 @@ export default function AppTabNav() {
       {TABS.map(({ href, label, icon: Icon }) => {
         const active =
           href === "/" ? pathname === "/" : pathname.startsWith(href);
+        const targetHref =
+          city === "melbourne" ? href : `${href}?city=${city}`;
         return (
           <Link
             key={href}
-            href={href}
+            href={targetHref}
             className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
               active
                 ? "bg-zinc-900 text-white shadow-xs"

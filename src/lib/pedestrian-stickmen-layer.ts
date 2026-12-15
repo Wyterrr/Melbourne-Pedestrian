@@ -148,7 +148,9 @@ function samplePolylineFast(
   };
 }
 
-export function createPedestrianStickmenLayer(): maplibregl.CustomLayerInterface & {
+export function createPedestrianStickmenLayer(
+  initialCenter: [number, number] = MELBOURNE_CBD_VIEW.center
+): maplibregl.CustomLayerInterface & {
   setPaths: (
     paths: WeightedStreetPath[],
     dataKey: string,
@@ -158,18 +160,18 @@ export function createPedestrianStickmenLayer(): maplibregl.CustomLayerInterface
   setLiveCount: (liveTotalCount: number, densityScale: number) => void;
   syncView: (map: maplibregl.Map) => void;
   setEnabled: (enabled: boolean) => void;
+  setOrigin: (center: [number, number]) => void;
+  setNightMode: (isNight: boolean) => void;
 } {
   let renderer: THREE.WebGLRenderer | null = null;
   let mapRef: maplibregl.Map | null = null;
   const camera = new THREE.Camera();
   const scene = new THREE.Scene();
 
-  const origin = maplibregl.MercatorCoordinate.fromLngLat(
-    MELBOURNE_CBD_VIEW.center,
-    0
-  );
-  const meterScale = origin.meterInMercatorCoordinateUnits();
-  const modelMatrix = new THREE.Matrix4()
+  let originCenter: [number, number] = initialCenter;
+  let origin = maplibregl.MercatorCoordinate.fromLngLat(originCenter, 0);
+  let meterScale = origin.meterInMercatorCoordinateUnits();
+  let modelMatrix = new THREE.Matrix4()
     .makeTranslation(origin.x, origin.y, 0)
     .scale(new THREE.Vector3(meterScale, meterScale, meterScale));
 
@@ -354,6 +356,31 @@ export function createPedestrianStickmenLayer(): maplibregl.CustomLayerInterface
     mapRef?.triggerRepaint();
   }
 
+  function setOrigin(center: [number, number]) {
+    if (
+      Math.abs(center[0] - originCenter[0]) < 0.05 &&
+      Math.abs(center[1] - originCenter[1]) < 0.05
+    ) {
+      return;
+    }
+    originCenter = center;
+    origin = maplibregl.MercatorCoordinate.fromLngLat(center, 0);
+    meterScale = origin.meterInMercatorCoordinateUnits();
+    modelMatrix = new THREE.Matrix4()
+      .makeTranslation(origin.x, origin.y, 0)
+      .scale(new THREE.Vector3(meterScale, meterScale, meterScale));
+    agents = [];
+    currentSig = "";
+    instancedPoseA.count = 0;
+    instancedPoseB.count = 0;
+    if (mapRef) syncView(mapRef);
+  }
+
+  function setNightMode(isNight: boolean) {
+    material.color.setHex(isNight ? 0xf8fafc : 0x18181b);
+    mapRef?.triggerRepaint();
+  }
+
   return {
     id: "pedestrian-stickmen-3d",
     type: "custom",
@@ -362,6 +389,8 @@ export function createPedestrianStickmenLayer(): maplibregl.CustomLayerInterface
     setLiveCount,
     syncView,
     setEnabled,
+    setOrigin,
+    setNightMode,
 
     onAdd(map, gl) {
       mapRef = map;
