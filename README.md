@@ -1,14 +1,15 @@
-# Melbourne Pedestrian — Analyse du trafic piétonnier
+# Melbourne Pedestrian — Analyse du trafic piétonnier (Multi-villes)
 
-Application **Next.js** dédiée à l'analyse et à la visualisation des données horaires de comptage piéton de la ville de **Melbourne** (*Pedestrian Counting System*).
+Application **Next.js** dédiée à l'analyse et à la visualisation 3D/analytique des données horaires de comptage piéton pour **Melbourne**, **Lyon** et **Toulouse** (avec pipeline ETL quotidien au format *Schéma national des mobilités*).
 
 ---
 
 ## 1. Présentation du projet
 
-Ce dépôt sert de base collaborative pour explorer, agréger et visualiser les flux piétons mesurés par le réseau de capteurs installés dans les rues de Melbourne depuis 2009.
-
-L'objectif est de construire une interface d'analyse interactive permettant d'étudier l'activité piétonne selon l'heure de la journée, les jours de la semaine, les mois, les zones géographiques et les directions de passage.
+Ce dépôt permet d'explorer, agréger et visualiser les flux piétons mesurés par les réseaux de capteurs urbains :
+- **Carte 3D interactive** (`/`) : bâtiments extrudés, stickmen animés par flux réel, position solaire astronomique réelle avec ombres portées et bascule automatique en **thème sombre la nuit**.
+- **Carte analytique** (`/analytics`) : heatmap, séries temporelles, classements des capteurs et comparaison par typologie.
+- **Multi-villes** : sélecteur intégré pour basculer entre **Melbourne** (données historiques depuis 2009), **Lyon** et **Toulouse**.
 
 ---
 
@@ -90,18 +91,64 @@ L'API supporte le langage de requête **ODSQL** (`select`, `where`, `group_by`, 
 
 ---
 
-## 4. Démarrage rapide
+## 4. Initialisation du projet (Collaborateurs)
 
-### 1. Cloner le dépôt
+### Prérequis
+
+Assurez-vous d'avoir installé sur votre machine :
+- **Docker** & **Docker Compose** (`docker compose version`)
+- **Node.js >= 20** et **npm**
+- **Python 3** (utilisé par le pipeline ETL des villes françaises)
+- **curl**, **unzip** et **make**
+
+### Initialisation en une commande (recommandé)
+
+Après avoir cloné le dépôt :
 
 ```bash
 git clone https://github.com/Wyterrr/Melbourne-Pedestrian.git
 cd Melbourne-Pedestrian
+make init
 ```
 
-### 2. Configurer les variables d'environnement
+Le script [`scripts/init.sh`](./scripts/init.sh) exécute automatiquement toutes les étapes nécessaires :
+1. Crée `.env.local` à partir de `.env.example` (si absent).
+2. Installe les dépendances Node.js (`npm install` si `node_modules/` est absent).
+3. Démarre PostgreSQL 17 dans Docker (`docker compose up -d db`) et attend qu'il soit prêt.
+4. Applique les scripts SQL d'initialisation (`01_schema.sql`, `02_analytics_views.sql`, `03_etl_metadata.sql`).
+5. Télécharge et importe le jeu de données complet de **Melbourne** (~7,64 M de mesures, 134 capteurs).
+6. Extrait et charge les données **Lyon** et **Toulouse** sur les 30 derniers jours via l'ETL Python (`scripts/etl/run-daily-etl.sh`), puis rafraîchit les vues matérialisées.
+7. Affiche un récapitulatif des capteurs et mesures chargés par ville.
 
-Copiez le fichier modèle et renseignez votre clé API locale :
+#### Variante rapide (sans télécharger les archives historiques de Melbourne)
+
+Si vous souhaitez démarrer rapidement uniquement avec **Lyon** et **Toulouse** (quelques secondes au lieu de plusieurs minutes pour les CSV de Melbourne) :
+
+```bash
+make init-fast
+# équivalent à : bash scripts/init.sh --skip-melbourne --etl-days 14
+```
+
+Vous pourrez toujours importer Melbourne plus tard avec `make data-melbourne`.
+
+#### Vérifier l'état de la base et lancer l'application
+
+```bash
+# Vérifier le nombre de capteurs et de mesures par ville
+make db-status
+
+# Démarrer l'application Next.js en local
+make dev
+# -> http://localhost:3000
+```
+
+---
+
+## 5. Détail de la configuration & commandes Make
+
+### Variables d'environnement
+
+Si vous configurez manuellement `.env.local` :
 
 ```bash
 cp .env.example .env.local
@@ -122,9 +169,27 @@ DATABASE_URL=postgresql://melbourne:melbourne@localhost:5432/melbourne_pedestria
 
 > **Important :** Le fichier `.env.local` est ignoré par Git (`.gitignore`). **Ne commitez jamais** votre clé API sur le dépôt.
 
-### 3. Lancer avec Docker Compose (recommandé en équipe)
+### Commandes `make` disponibles
 
-Démarrez simultanément la base de données PostgreSQL 17 et l'application Next.js :
+| Commande | Description |
+| :--- | :--- |
+| `make init` | Initialisation complète (`.env.local`, `npm install`, DB, Melbourne + Lyon + Toulouse) |
+| `make init-fast` | Initialisation rapide sans les archives CSV de Melbourne (Lyon + Toulouse sur 14 jours) |
+| `make db-up` | Démarre PostgreSQL et applique les 3 scripts SQL d'initialisation |
+| `make db-status` | Affiche le nombre de capteurs, de mesures et les dates min/max par ville |
+| `make db-psql` | Ouvre un shell `psql` dans le conteneur PostgreSQL |
+| `make db-down` | Arrête les conteneurs Docker (conserve le volume `postgres_data`) |
+| `make db-reset` | Supprime le volume PostgreSQL et réinitialise une base vierge |
+| `make data-melbourne` | Télécharge (`download-data.sh`) et importe (`import-data.sh`) Melbourne |
+| `make data-fr` | Lance l'ETL pour Lyon et Toulouse (`DAYS=30` par défaut, ex: `make data-fr DAYS=7`) |
+| `make data-lyon` | Lance l'ETL uniquement pour Lyon |
+| `make data-toulouse` | Lance l'ETL uniquement pour Toulouse |
+| `make etl-test` | Exécute les tests unitaires Python du pipeline ETL |
+| `make dev` | Lance Next.js en développement (`npm run dev`) |
+| `make build` | Compile Next.js pour la production |
+| `make lint` | Exécute ESLint sur le projet |
+
+### Lancer toute la stack avec Docker Compose (optionnel)
 
 ```bash
 docker compose up --build
@@ -132,46 +197,6 @@ docker compose up --build
 
 - Application Next.js : [http://localhost:3000](http://localhost:3000)
 - Base de données PostgreSQL : `localhost:5432` (dans le conteneur `web`, `DATABASE_URL` pointe automatiquement vers l'hôte `db`)
-
-Commandes Docker utiles :
-
-```bash
-# Lancer uniquement PostgreSQL en arrière-plan (pour développer Next.js en local avec npm run dev)
-docker compose up -d db
-
-# Arrêter les conteneurs (conserve les données PostgreSQL)
-docker compose down
-
-# Arrêter et réinitialiser complètement la base de données (supprime le volume postgres_data)
-docker compose down -v
-
-# Builder l'image de production standalone
-docker build --target runner -t melbourne-pedestrian .
-```
-
-### 4. Alternative : développement local sans conteneur pour Next.js
-
-Si vous préférez exécuter Next.js directement sur votre machine tout en utilisant PostgreSQL via Docker :
-
-```bash
-npm install
-docker compose up -d db
-npm run dev
-```
-
-### 5. Importer l'historique complet (2009–2026)
-
-L'API publique de Melbourne ne sert que les ~2 dernières années de données (~1,63 M d'enregistrements). Pour disposer de l'historique complet depuis mai 2009 (~7,64 M d'enregistrements dédoublonnés + 134 capteurs), exécutez :
-
-```bash
-# 1. Télécharger les archives CSV (2009–2022, 2022–2024, export récent + capteurs) dans data/
-npm run db:download
-
-# 2. Importer et dédoublonner le tout dans PostgreSQL via COPY
-npm run db:import
-```
-
-Les fichiers téléchargés sont stockés dans `data/` (ignoré par Git et Docker).
 
 ---
 
@@ -227,19 +252,25 @@ docker compose exec db psql -U melbourne -d melbourne_pedestrian
 
 ```text
 Melbourne-Pedestrian/
-├── data/                   # Exports CSV locaux 2009–2026 (ignoré par Git et Docker)
+├── data/                   # Exports CSV & fichiers ETL locaux (ignoré par Git et Docker)
 ├── db/
 │   └── init/
-│       └── 01_schema.sql   # Schéma initial PostgreSQL (sensors + pedestrian_counts)
+│       ├── 01_schema.sql           # Schéma initial PostgreSQL (sensors + pedestrian_counts)
+│       ├── 02_analytics_views.sql  # Vues matérialisées analytiques
+│       └── 03_etl_metadata.sql     # Colonnes multi-villes (city) & suivi ETL (etl_runs)
 ├── public/                 # Ressources statiques (SVG, images)
 ├── scripts/
-│   ├── download-data.sh    # Téléchargement des archives CSV + capteurs
-│   └── import-data.sh      # Import massif COPY + dédoublonnage dans PostgreSQL
+│   ├── init.sh             # Script d'initialisation complète pour les collaborateurs
+│   ├── download-data.sh    # Téléchargement des archives CSV Melbourne
+│   ├── import-data.sh      # Import massif COPY + dédoublonnage Melbourne
+│   └── etl/                # Pipeline ETL multi-villes (Lyon, Toulouse, Schéma national)
 ├── src/
-│   └── app/                # Routes, layouts et pages Next.js (App Router)
+│   └── app/                # Routes, layouts, API et pages Next.js (App Router)
 │       ├── globals.css     # Styles globaux & configuration Tailwind
 │       ├── layout.tsx      # Layout racine
-│       └── page.tsx        # Page d'accueil
+│       ├── page.tsx        # Carte 3D interactive
+│       └── analytics/      # Carte analytique
+├── Makefile                # Raccourcis d'init, DB, ETL et build
 ├── .dockerignore           # Fichiers exclus du contexte de build Docker
 ├── .env.example            # Modèle des variables d'environnement (suivi par Git)
 ├── .env.local              # Variables locales secrètes (ignoré par Git)
@@ -248,7 +279,7 @@ Melbourne-Pedestrian/
 ├── Dockerfile              # Image multi-stage Next.js (dev & runner standalone)
 ├── docker-compose.yml      # Orchestration Next.js (web) + PostgreSQL 17 (db)
 ├── eslint.config.mjs       # Configuration ESLint
-├── next.config.ts          # Configuration Next.js (output: "standalone")
+├── next.config.ts          # Configuration Next.js
 ├── openapi.json            # Spécification OpenAPI v3 de l'API Explore v2.1
 ├── package.json            # Dépendances et scripts npm
 └── tsconfig.json           # Configuration TypeScript
