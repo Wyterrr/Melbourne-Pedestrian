@@ -1,4 +1,6 @@
+import { DEFAULT_CITY_ID, type CityId } from "@/lib/cities";
 import { getDbPool } from "@/lib/db";
+import { classifySensorCategory } from "@/lib/sensor-category";
 import type {
   AnalyticsKpis,
   AnalyticsMapResponse,
@@ -37,6 +39,17 @@ interface DirectionJoinRow extends SensorBaseRow {
   avg_dir2: number | null;
 }
 
+interface NightlifeJoinRow extends SensorBaseRow {
+  avg_total: number | null;
+  night_share_pct: number | null;
+}
+
+interface CommuteJoinRow extends SensorBaseRow {
+  avg_total: number | null;
+  lunch_avg: number | null;
+  evening_avg: number | null;
+}
+
 interface TimelineJoinRow extends SensorBaseRow {
   year_avg: number | null;
   year_total: string | number | null;
@@ -58,7 +71,8 @@ function shortDirectionLabel(dir: string | null, fallback: string): string {
 export async function getAnalyticsMapData(
   mode: AnalyticsMode,
   year: number,
-  hour: number
+  hour: number,
+  city: CityId = DEFAULT_CITY_ID
 ): Promise<AnalyticsMapResponse> {
   const pool = getDbPool();
 
@@ -67,16 +81,21 @@ export async function getAnalyticsMapData(
     active_sensors: number;
     avg_per_sensor: number;
     total_count: string;
-  }>(`
+  }>(
+    `
     SELECT
-      year::INTEGER AS year,
+      y.year::INTEGER AS year,
       COUNT(*)::INTEGER AS active_sensors,
-      ROUND(AVG(avg_hourly)::NUMERIC, 1)::DOUBLE PRECISION AS avg_per_sensor,
-      SUM(total_count)::TEXT AS total_count
-    FROM mv_sensor_yearly_stats
-    GROUP BY year
-    ORDER BY year ASC
-  `);
+      ROUND(AVG(y.avg_hourly)::NUMERIC, 1)::DOUBLE PRECISION AS avg_per_sensor,
+      SUM(y.total_count)::TEXT AS total_count
+    FROM mv_sensor_yearly_stats y
+    JOIN sensors s ON s.location_id = y.location_id
+    WHERE s.city = $1
+    GROUP BY y.year
+    ORDER BY y.year ASC
+  `,
+    [city]
+  );
 
   const networkHistory: NetworkYearPoint[] = networkResult.rows.map((r) => ({
     year: Number(r.year),
@@ -94,7 +113,8 @@ export async function getAnalyticsMapData(
   let kpis: AnalyticsKpis;
 
   if (mode === "recovery") {
-    const res = await pool.query<SummaryJoinRow>(`
+    const res = await pool.query<SummaryJoinRow>(
+      `
       SELECT
         s.location_id,
         s.sensor_name,
@@ -112,9 +132,11 @@ export async function getAnalyticsMapData(
         m.avg_weekend
       FROM sensors s
       LEFT JOIN mv_sensor_summary m ON m.location_id = s.location_id
-      WHERE s.latitude IS NOT NULL AND s.longitude IS NOT NULL
+      WHERE s.city = $1 AND s.latitude IS NOT NULL AND s.longitude IS NOT NULL
       ORDER BY s.location_id ASC
-    `);
+    `,
+      [city]
+    );
 
     const validValues: number[] = [];
     let positiveCount = 0;
@@ -176,7 +198,8 @@ export async function getAnalyticsMapData(
       negativeCount,
     };
   } else if (mode === "profile") {
-    const res = await pool.query<SummaryJoinRow>(`
+    const res = await pool.query<SummaryJoinRow>(
+      `
       SELECT
         s.location_id,
         s.sensor_name,
@@ -194,9 +217,11 @@ export async function getAnalyticsMapData(
         m.avg_weekend
       FROM sensors s
       LEFT JOIN mv_sensor_summary m ON m.location_id = s.location_id
-      WHERE s.latitude IS NOT NULL AND s.longitude IS NOT NULL
+      WHERE s.city = $1 AND s.latitude IS NOT NULL AND s.longitude IS NOT NULL
       ORDER BY s.location_id ASC
-    `);
+    `,
+      [city]
+    );
 
     const diffs: number[] = [];
     let leisureCount = 0;
@@ -280,13 +305,13 @@ export async function getAnalyticsMapData(
       FROM sensors s
       LEFT JOIN mv_sensor_dow_hour_stats d
         ON d.location_id = s.location_id AND d.hourday = $1
-      WHERE s.latitude IS NOT NULL AND s.longitude IS NOT NULL
+      WHERE s.city = $2 AND s.latitude IS NOT NULL AND s.longitude IS NOT NULL
       GROUP BY
         s.location_id, s.sensor_name, s.sensor_description, s.status,
         s.installation_date, s.direction_1, s.direction_2, s.latitude, s.longitude
       ORDER BY s.location_id ASC
     `,
-      [hour]
+      [hour, city]
     );
 
     const dir1Shares: number[] = [];
@@ -358,6 +383,182 @@ export async function getAnalyticsMapData(
       positiveCount: dir1DominantCount,
       negativeCount: dir2DominantCount,
     };
+  } else if (mode === "nightlife") {
+    const res = await pool.query<NightlifeJoinRow>(
+      `
+      SELECT
+        s.location_id,
+        s.sensor_name,
+        s.sensor_description,
+        s.status,
+        s.installation_date::TEXT AS installation_date,
+        s.direction_1,
+        s.direction_2,
+        s.latitude,
+        s.longitude,
+        ROUND(
+          (SUM(d.avg_count_all * d.sample_count) / NULLIF(SUM(d.sample_count), 0))::NUMERIC,
+          1
+        )::DOUBLE PRECISION AS avg_total,
+        (
+          SUM(d.avg_count_all * d.sample_count) FILTER (WHERE d.hourday IN (20, 21, 22, 23, 0, 1))
+          / NULLIF(SUM(d.avg_count_all * d.sample_count), 0) * 100.0
+        )::DOUBLE PRECISION AS night_share_pct
+      FROM sensors s
+      LEFT JOIN mv_sensor_dow_hour_stats d ON d.location_id = s.location_id
+      WHERE s.city = $1 AND s.latitude IS NOT NULL AND s.longitude IS NOT NULL
+      GROUP BY
+        s.location_id, s.sensor_name, s.sensor_description, s.status,
+        s.installation_date, s.direction_1, s.direction_2, s.latitude, s.longitude
+      ORDER BY s.location_id ASC
+    `,
+      [city]
+    );
+
+    const shares = res.rows
+      .map((r) => r.night_share_pct)
+      .filter((v): v is number => v !== null && Number.isFinite(v));
+    const avgNightShare =
+      shares.length > 0
+        ? shares.reduce((a, b) => a + b, 0) / shares.length
+        : 13.5;
+
+    let nightlifeCount = 0;
+    let daytimeCount = 0;
+
+    sensors = res.rows.map((row) => {
+      const hasNight =
+        row.night_share_pct !== null &&
+        Number.isFinite(row.night_share_pct) &&
+        avgNightShare > 0;
+      const relPct = hasNight
+        ? ((row.night_share_pct! - avgNightShare) / avgNightShare) * 100
+        : null;
+
+      if (relPct !== null) {
+        if (relPct >= 0) nightlifeCount += 1;
+        else daytimeCount += 1;
+      }
+
+      return {
+        location_id: row.location_id,
+        sensor_name: row.sensor_name ?? `Capteur ${row.location_id}`,
+        sensor_description:
+          row.sensor_description ?? row.sensor_name ?? `Capteur ${row.location_id}`,
+        status: row.status ?? "A",
+        installation_date: row.installation_date,
+        direction_1: row.direction_1,
+        direction_2: row.direction_2,
+        lat: Number(row.latitude),
+        lon: Number(row.longitude),
+        metricValue: relPct !== null ? Math.round(relPct * 10) / 10 : null,
+        metricLabel: relPct !== null ? formatSignedPct(relPct) : "N/A",
+        volumeAvg: Number(row.avg_total ?? 0),
+        secondaryValue:
+          row.night_share_pct !== null
+            ? Math.round(row.night_share_pct * 10) / 10
+            : null,
+        hasData: hasNight,
+      };
+    });
+
+    kpis = {
+      headlineLabel: "Part moyenne nocturne (20h–02h)",
+      headlineValue: `${avgNightShare.toFixed(1)}%`,
+      subLabel: `${nightlifeCount} zones nocturnes · ${daytimeCount} zones diurnes`,
+      sensorsWithMetric: shares.length,
+      totalSensors: sensors.length,
+      positiveCount: nightlifeCount,
+      negativeCount: daytimeCount,
+    };
+  } else if (mode === "commute") {
+    const res = await pool.query<CommuteJoinRow>(
+      `
+      SELECT
+        s.location_id,
+        s.sensor_name,
+        s.sensor_description,
+        s.status,
+        s.installation_date::TEXT AS installation_date,
+        s.direction_1,
+        s.direction_2,
+        s.latitude,
+        s.longitude,
+        ROUND(
+          (SUM(d.avg_count_all * d.sample_count) / NULLIF(SUM(d.sample_count), 0))::NUMERIC,
+          1
+        )::DOUBLE PRECISION AS avg_total,
+        ROUND(
+          (SUM(d.avg_count_all * d.sample_count) FILTER (WHERE d.isodow BETWEEN 1 AND 5 AND d.hourday BETWEEN 12 AND 14)
+            / NULLIF(SUM(d.sample_count) FILTER (WHERE d.isodow BETWEEN 1 AND 5 AND d.hourday BETWEEN 12 AND 14), 0))::NUMERIC,
+          1
+        )::DOUBLE PRECISION AS lunch_avg,
+        ROUND(
+          (SUM(d.avg_count_all * d.sample_count) FILTER (WHERE d.isodow BETWEEN 1 AND 5 AND d.hourday BETWEEN 17 AND 19)
+            / NULLIF(SUM(d.sample_count) FILTER (WHERE d.isodow BETWEEN 1 AND 5 AND d.hourday BETWEEN 17 AND 19), 0))::NUMERIC,
+          1
+        )::DOUBLE PRECISION AS evening_avg
+      FROM sensors s
+      LEFT JOIN mv_sensor_dow_hour_stats d ON d.location_id = s.location_id
+      WHERE s.city = $1 AND s.latitude IS NOT NULL AND s.longitude IS NOT NULL
+      GROUP BY
+        s.location_id, s.sensor_name, s.sensor_description, s.status,
+        s.installation_date, s.direction_1, s.direction_2, s.latitude, s.longitude
+      ORDER BY s.location_id ASC
+    `,
+      [city]
+    );
+
+    const diffs: number[] = [];
+    let eveningCount = 0;
+    let lunchCount = 0;
+
+    sensors = res.rows.map((row) => {
+      const hasCommute =
+        row.lunch_avg !== null &&
+        row.lunch_avg > 0 &&
+        row.evening_avg !== null;
+      const diffPct = hasCommute
+        ? ((row.evening_avg! - row.lunch_avg!) / row.lunch_avg!) * 100
+        : null;
+
+      if (diffPct !== null) {
+        diffs.push(diffPct);
+        if (diffPct >= 0) eveningCount += 1;
+        else lunchCount += 1;
+      }
+
+      return {
+        location_id: row.location_id,
+        sensor_name: row.sensor_name ?? `Capteur ${row.location_id}`,
+        sensor_description:
+          row.sensor_description ?? row.sensor_name ?? `Capteur ${row.location_id}`,
+        status: row.status ?? "A",
+        installation_date: row.installation_date,
+        direction_1: row.direction_1,
+        direction_2: row.direction_2,
+        lat: Number(row.latitude),
+        lon: Number(row.longitude),
+        metricValue: diffPct !== null ? Math.round(diffPct * 10) / 10 : null,
+        metricLabel: diffPct !== null ? formatSignedPct(diffPct) : "N/A",
+        volumeAvg: Number(row.avg_total ?? 0),
+        secondaryValue: row.lunch_avg,
+        hasData: hasCommute,
+      };
+    });
+
+    const avgDiff =
+      diffs.length > 0 ? diffs.reduce((a, b) => a + b, 0) / diffs.length : 0;
+
+    kpis = {
+      headlineLabel: "Écart moyen Soir (17h–19h) vs Midi",
+      headlineValue: formatSignedPct(avgDiff),
+      subLabel: `${eveningCount} zones soir · ${lunchCount} zones midi`,
+      sensorsWithMetric: diffs.length,
+      totalSensors: sensors.length,
+      positiveCount: eveningCount,
+      negativeCount: lunchCount,
+    };
   } else {
     // timeline mode: selected year vs sensor historical average
     const res = await pool.query<TimelineJoinRow>(
@@ -380,10 +581,10 @@ export async function getAnalyticsMapData(
         ON y.location_id = s.location_id AND y.year = $1
       LEFT JOIN mv_sensor_summary m
         ON m.location_id = s.location_id
-      WHERE s.latitude IS NOT NULL AND s.longitude IS NOT NULL
+      WHERE s.city = $2 AND s.latitude IS NOT NULL AND s.longitude IS NOT NULL
       ORDER BY s.location_id ASC
     `,
-      [resolvedYear]
+      [resolvedYear, city]
     );
 
     const deltas: number[] = [];
@@ -650,6 +851,7 @@ export async function getSensorAnalyticsDetail(
       direction_2: s.direction_2,
       lat: Number(s.latitude),
       lon: Number(s.longitude),
+      category: classifySensorCategory(avgWeekday, avgWeekend),
     },
     summary: {
       firstDate: sum?.first_date ?? null,

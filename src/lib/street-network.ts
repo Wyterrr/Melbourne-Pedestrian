@@ -20,7 +20,6 @@ export interface WeightedStreetPath {
 }
 
 const METERS_PER_DEG_LAT = 111_320;
-const METERS_PER_DEG_LON = 111_320 * 0.79; // cos(-37.81 deg)
 const MAX_SENSOR_INFLUENCE_METERS = 300;
 const CHUNK_LENGTH_METERS = 50;
 // In OpenMapTiles, highway=pedestrian & footways (e.g. Bourke St Mall, Southbank) use class="path"
@@ -34,13 +33,18 @@ const WALKABLE_ROAD_CLASSES = new Set([
   "path",
 ]);
 
+function metersPerDegLon(lat: number): number {
+  return METERS_PER_DEG_LAT * Math.max(0.2, Math.cos((lat * Math.PI) / 180));
+}
+
 function distanceMeters(
   lonA: number,
   latA: number,
   lonB: number,
   latB: number
 ): number {
-  const dx = (lonB - lonA) * METERS_PER_DEG_LON;
+  const mLon = metersPerDegLon((latA + latB) * 0.5);
+  const dx = (lonB - lonA) * mLon;
   const dy = (latB - latA) * METERS_PER_DEG_LAT;
   return Math.hypot(dx, dy);
 }
@@ -170,7 +174,8 @@ function createSensorFallbackSegment(
 ): [number, number][] {
   const dir1 = (sensor.direction_1 || "").toLowerCase();
   const isNorthSouth = dir1.includes("north") || dir1.includes("south");
-  const halfLenDeg = 28 / (isNorthSouth ? METERS_PER_DEG_LAT : METERS_PER_DEG_LON);
+  const halfLenDeg =
+    28 / (isNorthSouth ? METERS_PER_DEG_LAT : metersPerDegLon(sensor.lat));
   const ratio = sensor.count / Math.max(maxSensorCount, 1);
   if (ratio <= 0) {
     return [

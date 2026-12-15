@@ -1,3 +1,4 @@
+import type * as maplibregl from "maplibre-gl";
 import type { StyleSpecification } from "maplibre-gl";
 
 export const MELBOURNE_CBD_VIEW = {
@@ -6,6 +7,75 @@ export const MELBOURNE_CBD_VIEW = {
   pitch: 56,
   bearing: -22,
 };
+
+type ThemePaintProp =
+  | "background-color"
+  | "fill-color"
+  | "fill-outline-color"
+  | "line-color"
+  | "text-color"
+  | "text-halo-color";
+
+const DAY_THEME_PAINTS: Array<[string, ThemePaintProp, string]> = [
+  ["background", "background-color", "#f3f1eb"],
+  ["park", "fill-color", "#c9e8bd"],
+  ["park", "fill-outline-color", "#94c982"],
+  ["landcover-green", "fill-color", "#cdeac2"],
+  ["landuse-green", "fill-color", "#d3ecc9"],
+  ["landuse-green", "fill-outline-color", "#a7d497"],
+  ["landuse-civic", "fill-color", "#eeeae0"],
+  ["water", "fill-color", "#add8f3"],
+  ["water", "fill-outline-color", "#7ebce3"],
+  ["waterway", "line-color", "#94cbe9"],
+  ["road-casing-minor", "line-color", "#dfddd3"],
+  ["road-casing-major", "line-color", "#d2cfc3"],
+  ["road-fill-minor", "line-color", "#fcfcfa"],
+  ["road-fill-major", "line-color", "#ffffff"],
+  ["rail-tracks", "line-color", "#b8b5aa"],
+  ["building-footprints", "fill-color", "#ffffff"],
+  ["building-footprints", "fill-outline-color", "#94a3b8"],
+  ["water-name-label", "text-color", "#3878a0"],
+  ["water-name-label", "text-halo-color", "#e4f3fc"],
+  ["road-label", "text-color", "#475569"],
+  ["road-label", "text-halo-color", "#ffffff"],
+  ["place-label", "text-color", "#334155"],
+  ["place-label", "text-halo-color", "#ffffff"],
+];
+
+const NIGHT_THEME_PAINTS: Array<[string, ThemePaintProp, string]> = [
+  ["background", "background-color", "#0f172a"],
+  ["park", "fill-color", "#132a24"],
+  ["park", "fill-outline-color", "#1d4237"],
+  ["landcover-green", "fill-color", "#152e27"],
+  ["landuse-green", "fill-color", "#163029"],
+  ["landuse-green", "fill-outline-color", "#204439"],
+  ["landuse-civic", "fill-color", "#172033"],
+  ["water", "fill-color", "#0b2239"],
+  ["water", "fill-outline-color", "#133658"],
+  ["waterway", "line-color", "#133658"],
+  ["road-casing-minor", "line-color", "#1e293b"],
+  ["road-casing-major", "line-color", "#273549"],
+  ["road-fill-minor", "line-color", "#293548"],
+  ["road-fill-major", "line-color", "#334155"],
+  ["rail-tracks", "line-color", "#475569"],
+  ["building-footprints", "fill-color", "#1e293b"],
+  ["building-footprints", "fill-outline-color", "#475569"],
+  ["water-name-label", "text-color", "#7dd3fc"],
+  ["water-name-label", "text-halo-color", "#0b2239"],
+  ["road-label", "text-color", "#cbd5e1"],
+  ["road-label", "text-halo-color", "#0f172a"],
+  ["place-label", "text-color", "#e2e8f0"],
+  ["place-label", "text-halo-color", "#0f172a"],
+];
+
+export function applyMapTheme(map: maplibregl.Map, isNight: boolean): void {
+  const paints = isNight ? NIGHT_THEME_PAINTS : DAY_THEME_PAINTS;
+  for (const [layerId, prop, value] of paints) {
+    if (map.getLayer(layerId)) {
+      map.setPaintProperty(layerId, prop, value);
+    }
+  }
+}
 
 export const MONOCHROME_3D_STYLE: StyleSpecification = {
   version: 8,

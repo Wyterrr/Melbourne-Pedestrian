@@ -1,5 +1,6 @@
 import type { NextRequest } from "next/server";
 import { getAnalyticsMapData } from "@/lib/analytics-queries";
+import { resolveCityId } from "@/lib/cities";
 import type { AnalyticsMode } from "@/types/analytics";
 
 const VALID_MODES = new Set<AnalyticsMode>([
@@ -7,10 +8,13 @@ const VALID_MODES = new Set<AnalyticsMode>([
   "profile",
   "direction",
   "timeline",
+  "nightlife",
+  "commute",
 ]);
 
 export async function GET(request: NextRequest) {
   const { searchParams } = request.nextUrl;
+  const city = resolveCityId(searchParams.get("city"));
 
   const rawMode = (searchParams.get("mode") ?? "recovery") as AnalyticsMode;
   const mode: AnalyticsMode = VALID_MODES.has(rawMode) ? rawMode : "recovery";
@@ -26,7 +30,7 @@ export async function GET(request: NextRequest) {
     : 8;
 
   try {
-    const data = await getAnalyticsMapData(mode, year, hour);
+    const data = await getAnalyticsMapData(mode, year, hour, city);
     return Response.json(data, {
       headers: {
         "Cache-Control": "public, s-maxage=300, stale-while-revalidate=600",

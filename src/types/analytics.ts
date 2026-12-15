@@ -1,4 +1,14 @@
-export type AnalyticsMode = "recovery" | "profile" | "direction" | "timeline";
+import type { SensorCategory } from "@/lib/sensor-category";
+
+export type { SensorCategory };
+
+export type AnalyticsMode =
+  | "recovery"
+  | "profile"
+  | "direction"
+  | "timeline"
+  | "nightlife"
+  | "commute";
 
 export interface AnalyticsSensorPoint {
   location_id: number;
@@ -89,6 +99,7 @@ export interface SensorDetailAnalyticsResponse {
     direction_2: string | null;
     lat: number;
     lon: number;
+    category: SensorCategory;
   };
   summary: {
     firstDate: string | null;

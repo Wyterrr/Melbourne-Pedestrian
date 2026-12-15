@@ -1,6 +1,7 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import * as maplibregl from "maplibre-gl";
 import {
   ArrowLeft,
@@ -20,8 +21,12 @@ import {
   TrendingDown,
   TrendingUp,
 } from "lucide-react";
+import CitySwitcher from "@/components/CitySwitcher";
 import { createCartoonBuildingsLayer } from "@/lib/cartoon-buildings-layer";
-import { MELBOURNE_CBD_VIEW, MONOCHROME_3D_STYLE } from "@/lib/map-style";
+import { getCityConfig, resolveCityId, DEFAULT_CITY_ID, type CityId } from "@/lib/cities";
+import { MONOCHROME_3D_STYLE } from "@/lib/map-style";
+import { getSensorCategoryMeta } from "@/lib/sensor-category";
+import { computeSolarPosition } from "@/lib/solar";
 import type {
   AnalyticsMapResponse,
   AnalyticsMode,
@@ -56,6 +61,16 @@ const MODE_OPTIONS: {
     id: "direction",
     label: "Flux Direction",
     shortDesc: "Sens dominant (Dir. 1 vs Dir. 2) par heure",
+  },
+  {
+    id: "nightlife",
+    label: "Vie nocturne",
+    shortDesc: "Zones animées 20h–02h vs moyenne diurne",
+  },
+  {
+    id: "commute",
+    label: "Midi / Soir",
+    shortDesc: "Pause déjeuner (12h–14h) vs sorties (17h–19h)",
   },
 ];
 
@@ -111,6 +126,20 @@ function getBadgeColor(
     if (value < 0) return "#3b82f6";
     if (value < 20) return "#8b5cf6";
     return "#6d28d9";
+  }
+
+  if (mode === "nightlife") {
+    if (value >= 25) return "#86198f";
+    if (value >= 0) return "#c026d3";
+    if (value > -25) return "#0284c7";
+    return "#075985";
+  }
+
+  if (mode === "commute") {
+    if (value >= 15) return "#b45309";
+    if (value >= 0) return "#d97706";
+    if (value > -15) return "#4f46e5";
+    return "#3730a3";
   }
 
   if (value >= 12) return "#0f766e";
@@ -213,6 +242,76 @@ function getHeatmapColorExpression(
     ];
   }
 
+  if (mode === "nightlife") {
+    if (layer === "primary") {
+      return [
+        "interpolate",
+        ["linear"],
+        ["heatmap-density"],
+        0,
+        "rgba(192, 38, 211, 0)",
+        0.25,
+        "rgba(240, 171, 252, 0.6)",
+        0.55,
+        "rgba(217, 70, 239, 0.84)",
+        0.85,
+        "rgba(162, 28, 175, 0.94)",
+        1,
+        "rgba(112, 26, 117, 0.98)",
+      ];
+    }
+    return [
+      "interpolate",
+      ["linear"],
+      ["heatmap-density"],
+      0,
+      "rgba(2, 132, 199, 0)",
+      0.25,
+      "rgba(125, 211, 252, 0.58)",
+      0.55,
+      "rgba(14, 165, 233, 0.82)",
+      0.85,
+      "rgba(3, 105, 161, 0.94)",
+      1,
+      "rgba(12, 74, 110, 0.98)",
+    ];
+  }
+
+  if (mode === "commute") {
+    if (layer === "primary") {
+      return [
+        "interpolate",
+        ["linear"],
+        ["heatmap-density"],
+        0,
+        "rgba(217, 119, 6, 0)",
+        0.25,
+        "rgba(252, 211, 77, 0.6)",
+        0.55,
+        "rgba(245, 158, 11, 0.84)",
+        0.85,
+        "rgba(180, 83, 9, 0.94)",
+        1,
+        "rgba(120, 53, 15, 0.98)",
+      ];
+    }
+    return [
+      "interpolate",
+      ["linear"],
+      ["heatmap-density"],
+      0,
+      "rgba(79, 70, 229, 0)",
+      0.25,
+      "rgba(165, 180, 252, 0.58)",
+      0.55,
+      "rgba(99, 102, 241, 0.82)",
+      0.85,
+      "rgba(67, 56, 202, 0.94)",
+      1,
+      "rgba(49, 46, 129, 0.98)",
+    ];
+  }
+
   // direction
   if (layer === "primary") {
     return [
@@ -308,6 +407,24 @@ function buildHeatmapSources(
       };
       if (s.metricValue >= 0) primaryFeatures.push(feature);
       else secondaryFeatures.push(feature);
+    } else if (mode === "nightlife") {
+      const magnitude = Math.min(1, Math.max(0.3, Math.abs(s.metricValue) / 55));
+      const feature: GeoJSON.Feature = {
+        type: "Feature",
+        geometry: { type: "Point", coordinates: [s.lon, s.lat] },
+        properties: { weight: magnitude },
+      };
+      if (s.metricValue >= 0) primaryFeatures.push(feature);
+      else secondaryFeatures.push(feature);
+    } else if (mode === "commute") {
+      const magnitude = Math.min(1, Math.max(0.3, Math.abs(s.metricValue) / 45));
+      const feature: GeoJSON.Feature = {
+        type: "Feature",
+        geometry: { type: "Point", coordinates: [s.lon, s.lat] },
+        properties: { weight: magnitude },
+      };
+      if (s.metricValue >= 0) primaryFeatures.push(feature);
+      else secondaryFeatures.push(feature);
     } else {
       // direction mode
       const magnitude = Math.min(1, Math.max(0.3, Math.abs(s.metricValue) / 35));
@@ -337,9 +454,27 @@ function heatCellColor(ratio: number): string {
   return "#09090b";
 }
 
+const emptySubscribe = () => () => {};
+
 export default function MelbourneAnalyticsMap() {
+  const router = useRouter();
+  const pathname = usePathname();
+  const searchParams = useSearchParams();
+  const isClient = useSyncExternalStore(
+    emptySubscribe,
+    () => true,
+    () => false
+  );
+  const selectedCity = isClient
+    ? resolveCityId(searchParams.get("city"))
+    : DEFAULT_CITY_ID;
+  const cityCfg = getCityConfig(selectedCity);
+
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<maplibregl.Map | null>(null);
+  const initialCityViewRef = useRef(cityCfg.view);
+  const cityFocusCenterRef = useRef<[number, number]>(cityCfg.view.center);
+  const needsCityCenterRef = useRef<CityId | null>(selectedCity);
   const buildingsLayerRef = useRef<ReturnType<
     typeof createCartoonBuildingsLayer
   > | null>(null);
@@ -368,7 +503,7 @@ export default function MelbourneAnalyticsMap() {
   const [hoveredSensorYear, setHoveredSensorYear] =
     useState<SensorYearlyPoint | null>(null);
 
-  // Fetch analytical map dataset whenever mode, year, or hour changes
+  // Fetch analytical map dataset whenever city, mode, year, or hour changes
   useEffect(() => {
     const controller = new AbortController();
     const timer = setTimeout(async () => {
@@ -376,6 +511,7 @@ export default function MelbourneAnalyticsMap() {
       setErrorMsg(null);
       try {
         const params = new URLSearchParams({
+          city: selectedCity,
           mode,
           year: String(year),
           hour: String(hour),
@@ -389,6 +525,12 @@ export default function MelbourneAnalyticsMap() {
         }
         const json = (await res.json()) as AnalyticsMapResponse;
         setMapData(json);
+        if (
+          json.availableYears.length > 0 &&
+          !json.availableYears.includes(year)
+        ) {
+          setYear(json.availableYears[json.availableYears.length - 1]);
+        }
       } catch (err) {
         if ((err as Error).name === "AbortError") return;
         setErrorMsg(
@@ -403,7 +545,7 @@ export default function MelbourneAnalyticsMap() {
       clearTimeout(timer);
       controller.abort();
     };
-  }, [mode, year, hour]);
+  }, [selectedCity, mode, year, hour]);
 
   // Fetch sensor deep-dive when a sensor is selected
   useEffect(() => {
@@ -488,13 +630,14 @@ export default function MelbourneAnalyticsMap() {
 
     maplibregl.setWorkerUrl("/maplibre-gl-worker.mjs");
 
+    const initialView = initialCityViewRef.current;
     const map = new maplibregl.Map({
       container: mapContainerRef.current,
       style: MONOCHROME_3D_STYLE,
-      center: MELBOURNE_CBD_VIEW.center,
-      zoom: MELBOURNE_CBD_VIEW.zoom,
-      pitch: MELBOURNE_CBD_VIEW.pitch,
-      bearing: MELBOURNE_CBD_VIEW.bearing,
+      center: initialView.center,
+      zoom: initialView.zoom,
+      pitch: initialView.pitch,
+      bearing: initialView.bearing,
       maxPitch: 60,
       minZoom: 12.5,
       maxZoom: 18.5,
@@ -593,7 +736,7 @@ export default function MelbourneAnalyticsMap() {
       });
 
       // Base 3D Cartoon Buildings rendered ABOVE the ground heatmaps
-      const buildingsLayer = createCartoonBuildingsLayer();
+      const buildingsLayer = createCartoonBuildingsLayer(initialView.center);
       buildingsLayerRef.current = buildingsLayer;
       map.addLayer(buildingsLayer);
 
@@ -751,7 +894,57 @@ export default function MelbourneAnalyticsMap() {
       );
       buildingsLayerRef.current.syncBuildings(map);
     }
-  }, [mapReady, mapData, selectedSensorId]);
+
+    // Centrer la caméra sur un capteur actif avec des données lors du chargement/changement de ville
+    if (needsCityCenterRef.current === selectedCity && mapData.sensors.length > 0) {
+      needsCityCenterRef.current = null;
+      const sorted = [...mapData.sensors].sort((a, b) => b.volumeAvg - a.volumeAvg);
+      const best =
+        sorted.find((s) => s.hasData && s.volumeAvg > 0) ??
+        sorted.find((s) => s.volumeAvg > 0) ??
+        sorted[0];
+      if (best) {
+        const targetCenter: [number, number] = [best.lon, best.lat];
+        cityFocusCenterRef.current = targetCenter;
+        buildingsLayerRef.current?.setOrigin(targetCenter);
+        map.flyTo({
+          center: targetCenter,
+          zoom: cityCfg.view.zoom,
+          pitch: cityCfg.view.pitch,
+          bearing: cityCfg.view.bearing,
+          duration: 950,
+        });
+      }
+    }
+  }, [mapReady, mapData, selectedSensorId, selectedCity, cityCfg]);
+
+  // Synchroniser le soleil 3D et le ciel sur la carte analytique selon la ville et l'heure
+  const analyticsSun = useMemo(() => {
+    const sunDate = `${year}-06-15`;
+    const sunHour = mode === "direction" ? hour : 14;
+    return computeSolarPosition({
+      date: sunDate,
+      hour: sunHour,
+      lat: cityCfg.view.center[1],
+      lon: cityCfg.view.center[0],
+      timeZone: cityCfg.timeZone,
+    });
+  }, [year, mode, hour, cityCfg]);
+
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapReady) return;
+    buildingsLayerRef.current?.setSunState(analyticsSun);
+    if (typeof map.setSky === "function") {
+      map.setSky({
+        "sky-color": analyticsSun.skyColorHex,
+        "horizon-color": analyticsSun.horizonColorHex,
+        "fog-color": analyticsSun.fogColorHex,
+        "sky-horizon-blend": 0.85,
+      });
+    }
+    map.triggerRepaint();
+  }, [mapReady, analyticsSun]);
 
   // Toggle clickable pins visibility
   useEffect(() => {
@@ -766,15 +959,50 @@ export default function MelbourneAnalyticsMap() {
     }
   }, [mapReady, showPins]);
 
+  // Re-center map when city changes (immediately to preset, refined on active sensor once mapData arrives)
+  const prevCityRef = useRef<CityId>(selectedCity);
+  useEffect(() => {
+    if (!mapReady || !mapRef.current) return;
+    if (prevCityRef.current === selectedCity) return;
+    prevCityRef.current = selectedCity;
+    needsCityCenterRef.current = selectedCity;
+    cityFocusCenterRef.current = cityCfg.view.center;
+
+    buildingsLayerRef.current?.setOrigin(cityCfg.view.center);
+
+    mapRef.current.flyTo({
+      center: cityCfg.view.center,
+      zoom: cityCfg.view.zoom,
+      pitch: cityCfg.view.pitch,
+      bearing: cityCfg.view.bearing,
+      duration: 950,
+    });
+  }, [selectedCity, cityCfg, mapReady]);
+
+  const handleCityChange = useCallback(
+    (nextCity: CityId) => {
+      if (nextCity === selectedCity) return;
+      setIsPlayingYears(false);
+      handleClearSensor();
+      needsCityCenterRef.current = nextCity;
+      const params = new URLSearchParams(searchParams.toString());
+      if (nextCity === "melbourne") params.delete("city");
+      else params.set("city", nextCity);
+      const qs = params.toString();
+      router.replace(qs ? `${pathname}?${qs}` : pathname, { scroll: false });
+    },
+    [selectedCity, searchParams, pathname, router, handleClearSensor]
+  );
+
   const handleResetView = useCallback(() => {
     mapRef.current?.flyTo({
-      center: MELBOURNE_CBD_VIEW.center,
-      zoom: MELBOURNE_CBD_VIEW.zoom,
-      pitch: MELBOURNE_CBD_VIEW.pitch,
-      bearing: MELBOURNE_CBD_VIEW.bearing,
+      center: cityFocusCenterRef.current,
+      zoom: cityCfg.view.zoom,
+      pitch: cityCfg.view.pitch,
+      bearing: cityCfg.view.bearing,
       duration: 750,
     });
-  }, []);
+  }, [cityCfg]);
 
   const handleZoom = useCallback((delta: number) => {
     const map = mapRef.current;
@@ -839,7 +1067,7 @@ export default function MelbourneAnalyticsMap() {
         <div className="flex items-center justify-between gap-2">
           <div>
             <h1 className="text-xs font-bold tracking-wider text-zinc-900 uppercase">
-              MELBOURNE — HEATMAP ANALYTIQUE
+              {cityCfg.shortLabel} — HEATMAP ANALYTIQUE
             </h1>
             <p className="mt-0.5 text-[11px] text-zinc-500">
               {activeModeMeta.shortDesc}
@@ -850,7 +1078,17 @@ export default function MelbourneAnalyticsMap() {
           )}
         </div>
 
-        {/* 4 Heatmap Modes */}
+        <div className="mt-2">
+          <CitySwitcher selectedCity={selectedCity} onSelectCity={handleCityChange} />
+        </div>
+
+        {mapData && mapData.sensors.length === 0 && !loadingMap && (
+          <div className="mt-2 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] leading-snug text-amber-900">
+            Aucune donnée analytique disponible pour {cityCfg.name} actuellement.
+          </div>
+        )}
+
+        {/* 6 Heatmap Modes */}
         <div className="mt-2.5 grid grid-cols-2 gap-1.5">
           {MODE_OPTIONS.map((opt) => {
             const active = opt.id === mode;
@@ -901,12 +1139,26 @@ export default function MelbourneAnalyticsMap() {
               onChange={(e) => setYear(Number(e.target.value))}
               className="mono-slider mt-2 w-full"
             />
-            <div className="mt-1 flex justify-between font-mono text-[10px] text-zinc-500">
-              <span>2009</span>
-              <span>2015</span>
-              <span>2020</span>
-              <span>2026</span>
-            </div>
+            {mapData && mapData.availableYears.length > 1 ? (
+              <div className="mt-1 flex justify-between font-mono text-[10px] text-zinc-500">
+                <span>{mapData.availableYears[0]}</span>
+                <span>
+                  {
+                    mapData.availableYears[
+                      Math.floor((mapData.availableYears.length - 1) / 2)
+                    ]
+                  }
+                </span>
+                <span>
+                  {mapData.availableYears[mapData.availableYears.length - 1]}
+                </span>
+              </div>
+            ) : (
+              <div className="mt-1 flex justify-between font-mono text-[10px] text-zinc-500">
+                <span>{mapData?.availableYears[0] ?? year}</span>
+                <span>Historique récent</span>
+              </div>
+            )}
           </div>
         )}
 
@@ -1020,6 +1272,62 @@ export default function MelbourneAnalyticsMap() {
                 </div>
               </div>
             </div>
+          ) : mode === "nightlife" ? (
+            <div className="space-y-1.5">
+              <div className="text-[10px] font-semibold tracking-wide text-zinc-500 uppercase">
+                Activité nocturne (20h–02h vs moy. CBD)
+              </div>
+              <div className="grid grid-cols-2 gap-2 text-[10px] font-medium text-zinc-700">
+                <div>
+                  <div
+                    className="h-2 w-full rounded-full"
+                    style={{
+                      background:
+                        "linear-gradient(90deg, #f0abfc 0%, #d946ef 55%, #701a75 100%)",
+                    }}
+                  />
+                  <div className="mt-0.5">Vie nocturne (&gt; moy.)</div>
+                </div>
+                <div>
+                  <div
+                    className="h-2 w-full rounded-full"
+                    style={{
+                      background:
+                        "linear-gradient(90deg, #7dd3fc 0%, #0ea5e9 55%, #0c4a6e 100%)",
+                    }}
+                  />
+                  <div className="mt-0.5">Quartiers diurnes (&lt; moy.)</div>
+                </div>
+              </div>
+            </div>
+          ) : mode === "commute" ? (
+            <div className="space-y-1.5">
+              <div className="text-[10px] font-semibold tracking-wide text-zinc-500 uppercase">
+                Semaine : Midi (12h–14h) vs Soir (17h–19h)
+              </div>
+              <div className="grid grid-cols-2 gap-2 text-[10px] font-medium text-zinc-700">
+                <div>
+                  <div
+                    className="h-2 w-full rounded-full"
+                    style={{
+                      background:
+                        "linear-gradient(90deg, #fcd34d 0%, #f59e0b 55%, #78350f 100%)",
+                    }}
+                  />
+                  <div className="mt-0.5">Pointe Soir (&gt; 0%)</div>
+                </div>
+                <div>
+                  <div
+                    className="h-2 w-full rounded-full"
+                    style={{
+                      background:
+                        "linear-gradient(90deg, #a5b4fc 0%, #6366f1 55%, #312e81 100%)",
+                    }}
+                  />
+                  <div className="mt-0.5">Pointe Midi (&lt; 0%)</div>
+                </div>
+              </div>
+            </div>
           ) : (
             <div className="space-y-1.5">
               <div className="text-[10px] font-semibold tracking-wide text-zinc-500 uppercase">
@@ -1100,10 +1408,11 @@ export default function MelbourneAnalyticsMap() {
         <button
           type="button"
           onClick={handleResetView}
+          title={cityCfg.resetTitle}
           className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border-2 border-zinc-900/85 bg-white/95 px-3 py-2 text-xs font-semibold text-zinc-900 shadow-[0_6px_18px_rgba(0,0,0,0.08)] backdrop-blur-md transition hover:bg-zinc-900 hover:text-white"
         >
           <Compass className="h-3.5 w-3.5" />
-          Vue CBD
+          {cityCfg.viewLabel2D.replace(" 2D", "")}
         </button>
       </div>
 
@@ -1141,6 +1450,21 @@ export default function MelbourneAnalyticsMap() {
                     <span className="font-mono font-semibold text-zinc-700">
                       {sensorDetail?.sensor.sensor_name ?? `#${selectedSensorId}`}
                     </span>
+                    {sensorDetail?.sensor.category && (() => {
+                      const cat = getSensorCategoryMeta(
+                        sensorDetail.sensor.category
+                      );
+                      return (
+                        <span
+                          className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-semibold ${cat.badgeClass}`}
+                        >
+                          <span
+                            className={`h-1.5 w-1.5 rounded-full ${cat.dotClass}`}
+                          />
+                          {cat.label}
+                        </span>
+                      );
+                    })()}
                     {sensorDetail?.sensor.installation_date && (
                       <span>
                         · Depuis{" "}
@@ -1495,7 +1819,11 @@ export default function MelbourneAnalyticsMap() {
                         ? "Top 5 — Zones Loisirs / WE"
                         : mode === "direction"
                           ? "Top 5 — Flux Direction 1"
-                          : "Top 5 — Plus fortes hausses"}
+                          : mode === "nightlife"
+                            ? "Top 5 — Plus nocturnes (20h–02h)"
+                            : mode === "commute"
+                              ? "Top 5 — Dominante Soir (17h–19h)"
+                              : "Top 5 — Plus fortes hausses"}
                   </h3>
                   <div className="mt-1.5 space-y-1">
                     {rankedSensors.top.map((s) => (
@@ -1546,9 +1874,13 @@ export default function MelbourneAnalyticsMap() {
                       ? "Top 5 — Zones Bureaux / Semaine"
                       : mode === "direction"
                         ? "Top 5 — Flux Direction 2"
-                        : mode === "timeline"
-                          ? `Top 5 — En retrait vs moyenne (${year})`
-                          : "Top 5 — Plus forts reculs"}
+                        : mode === "nightlife"
+                          ? "Top 5 — Zones plus diurnes"
+                          : mode === "commute"
+                            ? "Top 5 — Dominante Midi (12h–14h)"
+                            : mode === "timeline"
+                              ? `Top 5 — En retrait vs moyenne (${year})`
+                              : "Top 5 — Plus forts reculs"}
                   </h3>
                   <div className="mt-1.5 space-y-1">
                     {rankedSensors.bottom.map((s) => (

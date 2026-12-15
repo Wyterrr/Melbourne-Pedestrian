@@ -1,5 +1,10 @@
+import { Suspense } from "react";
 import MelbournePedestrianMap from "@/components/MelbournePedestrianMap";
 
 export default function Home() {
-  return <MelbournePedestrianMap />;
+  return (
+    <Suspense fallback={null}>
+      <MelbournePedestrianMap />
+    </Suspense>
+  );
 }

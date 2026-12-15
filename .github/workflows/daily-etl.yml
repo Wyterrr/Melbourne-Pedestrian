@@ -1,0 +1,91 @@
+name: Daily Pedestrian ETL (Lyon & Rennes)
+
+on:
+  schedule:
+    # Tous les jours à 04:15 UTC (05:15 CET / 06:15 CEST)
+    - cron: "15 4 * * *"
+  workflow_dispatch:
+    inputs:
+      city:
+        description: "Ville cible (all, lyon, toulouse, rennes)"
+        required: true
+        default: "all"
+        type: choice
+        options:
+          - all
+          - lyon
+          - toulouse
+          - rennes
+      days:
+        description: "Nombre de jours glissants à extraire"
+        required: true
+        default: "3"
+        type: string
+
+jobs:
+  etl-test-and-sync:
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: etl_user
+          POSTGRES_PASSWORD: etl_password
+          POSTGRES_DB: pedestrian_etl
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U etl_user -d pedestrian_etl"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install PostgreSQL client
+        run: sudo apt-get update && sudo apt-get install -y postgresql-client
+
+      - name: Run ETL unit & validation tests
+        run: python3 -m unittest discover -s scripts/etl -p "test_*.py" -v
+
+      - name: Run daily ETL with verification against Postgres
+        env:
+          # En production, renseignez le secret PROD_DATABASE_URL pour pousser vers la BDD cible
+          DATABASE_URL: ${{ secrets.PROD_DATABASE_URL || 'postgresql://etl_user:etl_password@localhost:5432/pedestrian_etl' }}
+        run: |
+          chmod +x scripts/etl/load_to_postgres.sh scripts/etl/run-daily-etl.sh
+          bash scripts/etl/run-daily-etl.sh \
+            --city "${{ inputs.city || 'all' }}" \
+            --days "${{ inputs.days || '3' }}"
+
+      - name: Print ETL audit summary
+        if: always()
+        env:
+          DATABASE_URL: ${{ secrets.PROD_DATABASE_URL || 'postgresql://etl_user:etl_password@localhost:5432/pedestrian_etl' }}
+        run: |
+          psql "$DATABASE_URL" -c "
+            SELECT run_id, city, status, window_start, window_end,
+                   sites_count, channels_count, measures_raw_count,
+                   hourly_rows_count, rows_upserted, warnings, error_message
+            FROM etl_runs
+            ORDER BY run_id DESC
+            LIMIT 10;
+          "
+
+      - name: Upload ETL manifests and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: etl-artifacts-${{ github.run_id }}
+          path: |
+            data/etl/**/manifest.json
+            data/etl/logs/*.log
+          retention-days: 14
