@@ -1,5 +1,8 @@
 import type { NextRequest } from "next/server";
-import { getPedestrianMapDataFromDb } from "@/lib/pedestrian-queries";
+import {
+  getPedestrianMapDataByDateFromDb,
+  getPedestrianMapDataFromDb,
+} from "@/lib/pedestrian-queries";
 import type { PeriodMode } from "@/types/pedestrian";
 
 const VALID_PERIODS = new Set<PeriodMode>([
@@ -17,11 +20,16 @@ export async function GET(request: NextRequest) {
     ? Math.max(0, Math.min(23, Math.floor(hourParam)))
     : 14;
 
+  const dateParam = searchParams.get("date");
   const rawPeriod = (searchParams.get("period") ?? "friday") as PeriodMode;
   const period: PeriodMode = VALID_PERIODS.has(rawPeriod) ? rawPeriod : "friday";
 
   try {
-    const data = await getPedestrianMapDataFromDb(hour, period);
+    const data =
+      dateParam && /^\d{4}-\d{2}-\d{2}$/.test(dateParam)
+        ? await getPedestrianMapDataByDateFromDb(dateParam, hour)
+        : await getPedestrianMapDataFromDb(hour, period);
+
     return Response.json(data, {
       headers: {
         "Cache-Control": "public, s-maxage=120, stale-while-revalidate=300",
