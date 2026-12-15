@@ -1,6 +1,8 @@
 import type { Metadata } from "next";
+import { Suspense } from "react";
 import { Geist, Geist_Mono } from "next/font/google";
 import "maplibre-gl/dist/maplibre-gl.css";
+import AppTabNav from "@/components/AppTabNav";
 import "./globals.css";
 
 const geistSans = Geist({
@@ -26,6 +28,9 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
       className={`${geistSans.variable} ${geistMono.variable} h-full antialiased`}
     >
       <body className="h-full w-full overflow-hidden bg-[#f4f5f6] text-zinc-900 font-sans">
+        <Suspense fallback={null}>
+          <AppTabNav />
+        </Suspense>
         {children}
       </body>
     </html>
