@@ -1,11 +1,14 @@
 "use client";
 
-import { Box, Check, Flame, Footprints, Radio } from "lucide-react";
+import { Box, Check, Flame, Footprints, Gauge, Radio } from "lucide-react";
+import type { QualityMode } from "@/lib/quality-settings";
 import type { ActiveModes, VisualizationMode } from "@/types/pedestrian";
 
 interface OptionsPanelProps {
   is3DEnabled: boolean;
   onToggle3D: () => void;
+  qualityMode?: QualityMode;
+  onQualityModeChange?: (mode: QualityMode) => void;
   activeModes: ActiveModes;
   onToggleMode: (mode: VisualizationMode) => void;
   peopleDensityPercent: number;
@@ -41,9 +44,17 @@ const VIZ_OPTIONS: {
 
 const DENSITY_PRESETS = [10, 25, 50, 100];
 
+const QUALITY_OPTIONS: { id: QualityMode; label: string }[] = [
+  { id: "auto", label: "Auto" },
+  { id: "high", label: "Haute" },
+  { id: "eco", label: "Éco" },
+];
+
 export default function OptionsPanel({
   is3DEnabled,
   onToggle3D,
+  qualityMode = "auto",
+  onQualityModeChange,
   activeModes,
   onToggleMode,
   peopleDensityPercent,
@@ -88,6 +99,39 @@ export default function OptionsPanel({
           />
         </button>
       </div>
+
+      {/* 3D Quality Selector */}
+      {is3DEnabled && onQualityModeChange && (
+        <div className="mt-2 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 text-[11px] font-medium text-zinc-600">
+            <Gauge className="h-3 w-3 text-zinc-500" />
+            <span>Qualité 3D</span>
+          </div>
+          <div
+            className="grid grid-cols-3 gap-0.5 rounded-md border border-zinc-200 bg-zinc-100 p-0.5"
+            role="group"
+            aria-label="Qualité 3D"
+          >
+            {QUALITY_OPTIONS.map((opt) => {
+              const selected = qualityMode === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => onQualityModeChange(opt.id)}
+                  className={`rounded px-2 py-0.5 text-[10px] font-semibold transition cursor-pointer ${
+                    selected
+                      ? "bg-zinc-900 text-white shadow-xs"
+                      : "text-zinc-600 hover:text-zinc-900"
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {/* Stackable Modeling Methods */}
       <div className="mt-3 border-t border-zinc-200 pt-2.5">

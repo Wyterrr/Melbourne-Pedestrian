@@ -31,8 +31,10 @@ import CitySwitcher from "@/components/CitySwitcher";
 import { clampToCity } from "@/lib/city-map-geometry";
 import { cityMapStyle, addCityBoundary, switchCityBoundary, showPlanetOverview } from "@/lib/city-map-limits";
 import { createCartoonBuildingsLayer } from "@/lib/cartoon-buildings-layer";
+import { cachedFetchJson, scheduleIdlePrefetch } from "@/lib/client-api-cache";
 import { getCityConfig, resolveCityId, DEFAULT_CITY_ID, type CityId } from "@/lib/cities";
 import { applyMapTheme, MONOCHROME_3D_STYLE } from "@/lib/map-style";
+import { loadSavedQualityMode } from "@/lib/quality-settings";
 import { getSensorCategoryMeta } from "@/lib/sensor-category";
 import { computeSolarPosition } from "@/lib/solar";
 import type {
@@ -511,14 +513,10 @@ export default function MelbourneAnalyticsMap() {
           year: String(year),
           hour: String(hour),
         });
-        const res = await fetch(`/api/analytics?${params.toString()}`, {
-          signal: controller.signal,
-        });
-        if (!res.ok) {
-          const payload = await res.json().catch(() => ({}));
-          throw new Error(payload.error || `Erreur API (${res.status})`);
-        }
-        const json = (await res.json()) as AnalyticsMapResponse;
+        const json = await cachedFetchJson<AnalyticsMapResponse>(
+          `/api/analytics?${params.toString()}`,
+          { signal: controller.signal }
+        );
         setMapData(json);
         if (
           json.availableYears.length > 0 &&
@@ -542,6 +540,22 @@ export default function MelbourneAnalyticsMap() {
     };
   }, [selectedCity, mode, year, hour]);
 
+  // Idle background preloading: neighboring Analytics modes and z14 tiles
+  useEffect(() => {
+    if (!mapReady || !mapData) return;
+    const urls = MODE_OPTIONS.filter((m) => m.id !== mode).map((m) => {
+      const params = new URLSearchParams({
+        city: selectedCity,
+        mode: m.id,
+        year: String(year),
+        hour: String(hour),
+      });
+      return `/api/analytics?${params.toString()}`;
+    });
+    buildingsLayerRef.current?.preloadCityTiles(cityFocusCenterRef.current);
+    return scheduleIdlePrefetch(urls);
+  }, [mapReady, mapData, selectedCity, mode, year, hour]);
+
   // Fetch sensor deep-dive when a sensor is selected
   useEffect(() => {
     if (selectedSensorId === null) return;
@@ -552,11 +566,10 @@ export default function MelbourneAnalyticsMap() {
     (async () => {
       setLoadingDetail(true);
       try {
-        const res = await fetch(`/api/analytics/sensor/${selectedSensorId}`, {
-          signal: controller.signal,
-        });
-        if (!res.ok) throw new Error(`Erreur (${res.status})`);
-        const json = (await res.json()) as SensorDetailAnalyticsResponse;
+        const json = await cachedFetchJson<SensorDetailAnalyticsResponse>(
+          `/api/analytics/sensor/${selectedSensorId}`,
+          { signal: controller.signal }
+        );
         if (active) setSensorDetail(json);
       } catch (err) {
         if ((err as Error).name === "AbortError") return;
@@ -732,6 +745,7 @@ export default function MelbourneAnalyticsMap() {
 
       // Base 3D Cartoon Buildings rendered ABOVE the ground heatmaps
       const buildingsLayer = createCartoonBuildingsLayer(initialView.center);
+      buildingsLayer.setQualityMode(loadSavedQualityMode());
       buildingsLayerRef.current = buildingsLayer;
       map.addLayer(buildingsLayer);
 

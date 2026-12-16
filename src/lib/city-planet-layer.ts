@@ -13,6 +13,13 @@ export function createCityPlanetLayer(initialCenter: CityCenter): maplibregl.Cus
   let edgeVisible = true;
   function syncVisibility() {
     if (!map) return;
+    if (map.getZoom() > 14.2) {
+      const c = map.getCenter();
+      if (distanceMeters(currentCenter, [c.lng, c.lat]) < CITY_RADIUS_METERS - 1500) {
+        edgeVisible = false;
+        return;
+      }
+    }
     const bounds = map.getBounds();
     edgeVisible = [bounds.getNorthWest(), bounds.getNorthEast(), bounds.getSouthEast(), bounds.getSouthWest()]
       .some(p => distanceMeters(currentCenter, [p.lng, p.lat]) > CITY_RADIUS_METERS - 500);
