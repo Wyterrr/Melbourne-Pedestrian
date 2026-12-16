@@ -10,9 +10,15 @@ import {
   Play,
   Radio,
 } from "lucide-react";
+import { DailySparklineChart } from "@/components/AnalyticsCharts";
 import CitySwitcher from "@/components/CitySwitcher";
 import { getCityConfig, type CityId } from "@/lib/cities";
-import type { PedestrianMapResponse, PlaybackMode } from "@/types/pedestrian";
+import type { SolarPosition } from "@/lib/solar";
+import type {
+  HourlyProfilePoint,
+  PedestrianMapResponse,
+  PlaybackMode,
+} from "@/types/pedestrian";
 
 interface DataControlPanelProps {
   selectedCity: CityId;
@@ -44,6 +50,8 @@ interface DataControlPanelProps {
   isPlaying: boolean;
   playbackProgress: number;
   onTogglePlay: () => void;
+  hourlyProfile?: HourlyProfilePoint[];
+  solar?: SolarPosition;
 }
 
 const MONTH_NAMES_FR = [
@@ -129,6 +137,8 @@ export default function DataControlPanel({
   isPlaying,
   playbackProgress,
   onTogglePlay,
+  hourlyProfile,
+  solar,
 }: DataControlPanelProps) {
   const cityCfg = getCityConfig(selectedCity);
   const activeDate =
@@ -335,6 +345,15 @@ export default function DataControlPanel({
 
         {playbackMode === "hourly" ? (
           <div className="mt-2">
+            {hourlyProfile && hourlyProfile.length > 0 && (
+              <DailySparklineChart
+                profile={hourlyProfile}
+                activeHour={Math.min(hour, maxHour)}
+                sunriseHour={solar?.sunriseHourLocal}
+                sunsetHour={solar?.sunsetHourLocal}
+                onSelectHour={onHourChange}
+              />
+            )}
             <input
               type="range"
               min={0}
@@ -343,7 +362,7 @@ export default function DataControlPanel({
               value={Math.min(hour, maxHour)}
               onChange={(e) => onHourChange(Number(e.target.value))}
               aria-label="Heure de la journée"
-              className="mono-slider w-full"
+              className="mono-slider mt-2 w-full"
             />
             <div className="mt-1 flex justify-between font-mono text-[10px] text-zinc-500">
               <span>00:00</span>

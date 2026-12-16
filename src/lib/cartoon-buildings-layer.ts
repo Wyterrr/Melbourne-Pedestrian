@@ -10,9 +10,8 @@ import type { SolarPosition } from "@/lib/solar";
 const TILE_JSON_URL = "https://tiles.openfreemap.org/planet";
 const SOURCE_ZOOM = 14;
 const MIN_3D_ZOOM = 14.1;
-const MAX_BUILDINGS = 1600;
-const MAX_CACHED_BUILDING_GEOMETRIES = 4000;
-const MAX_TREES = 400;
+const MAX_BUILDINGS = 1700;
+const MAX_TREES = 1200;
 const SENSOR_RADIUS_METERS = COVERAGE_RADIUS_METERS;
 const SENSOR_RADIUS_SQ = SENSOR_RADIUS_METERS * SENSOR_RADIUS_METERS;
 const METERS_PER_DEG_LAT = 111_320;
@@ -21,6 +20,7 @@ const ROAD_CLEARANCE_METERS_SQ = 3.5 * 3.5;
 function metersPerDegLon(lat: number): number {
   return METERS_PER_DEG_LAT * Math.max(0.2, Math.cos((lat * Math.PI) / 180));
 }
+
 const ROAD_CLASSES_FOR_CLEARANCE = new Set([
   "primary",
   "secondary",
@@ -29,6 +29,13 @@ const ROAD_CLASSES_FOR_CLEARANCE = new Set([
   "motorway",
   "minor",
   "pedestrian",
+]);
+
+const AVENUE_TREE_ROAD_CLASSES = new Set([
+  "primary",
+  "secondary",
+  "tertiary",
+  "trunk",
 ]);
 
 export interface SensorPoint {
@@ -40,9 +47,27 @@ interface DecodedBuilding {
   key: string;
   centroidLon: number;
   centroidLat: number;
+  minLon: number;
+  maxLon: number;
+  minLat: number;
+  maxLat: number;
   rings: number[][][];
   heightMeters: number;
   baseMeters: number;
+  areaSqM: number;
+  colour?: string;
+}
+
+interface RoadSegmentItem {
+  ax: number;
+  ay: number;
+  bx: number;
+  by: number;
+  minLon: number;
+  maxLon: number;
+  minLat: number;
+  maxLat: number;
+  cls: string;
 }
 
 function hash01(seed: number): number {
@@ -68,8 +93,8 @@ function pointInRing(lon: number, lat: number, ring: number[][]): boolean {
 function pointToSegmentDistSqMeters(
   lon: number,
   lat: number,
-  a: number[],
-  b: number[]
+  a: [number, number] | number[],
+  b: [number, number] | number[]
 ): number {
   const mLon = metersPerDegLon(lat);
   const px = (lon - a[0]) * mLon;
@@ -98,10 +123,20 @@ function ringAreaApproxSqMeters(ring: number[][]): number {
   return Math.abs(area) * 0.5;
 }
 
-function getRingCentroid(ring: number[][]): [number, number] | null {
+function getRingInfo(ring: number[][]): {
+  centroid: [number, number];
+  minLon: number;
+  maxLon: number;
+  minLat: number;
+  maxLat: number;
+} | null {
   if (!ring || ring.length < 3) return null;
   let sumLon = 0;
   let sumLat = 0;
+  let minLon = Infinity;
+  let maxLon = -Infinity;
+  let minLat = Infinity;
+  let maxLat = -Infinity;
   const count =
     ring.length > 3 &&
     ring[0][0] === ring[ring.length - 1][0] &&
@@ -109,10 +144,22 @@ function getRingCentroid(ring: number[][]): [number, number] | null {
       ? ring.length - 1
       : ring.length;
   for (let i = 0; i < count; i++) {
-    sumLon += ring[i][0];
-    sumLat += ring[i][1];
+    const lon = ring[i][0];
+    const lat = ring[i][1];
+    sumLon += lon;
+    sumLat += lat;
+    if (lon < minLon) minLon = lon;
+    if (lon > maxLon) maxLon = lon;
+    if (lat < minLat) minLat = lat;
+    if (lat > maxLat) maxLat = lat;
   }
-  return [sumLon / count, sumLat / count];
+  return {
+    centroid: [sumLon / count, sumLat / count],
+    minLon,
+    maxLon,
+    minLat,
+    maxLat,
+  };
 }
 
 function lonToTileX(lon: number, z: number): number {
@@ -123,6 +170,182 @@ function latToTileY(lat: number, z: number): number {
   const sin = Math.sin((lat * Math.PI) / 180);
   const y = 0.5 - Math.log((1 + sin) / (1 - sin)) / (4 * Math.PI);
   return Math.floor(y * (1 << z));
+}
+
+const OSM_COLOR_HEX: Record<string, string> = {
+  white: "#e8e6e0",
+  beige: "#ddd2be",
+  tan: "#cbb89c",
+  cream: "#e8e0ce",
+  ivory: "#eae4d6",
+  silver: "#c6ccd3",
+  grey: "#adb5be",
+  gray: "#adb5be",
+  lightgray: "#cdd3da",
+  lightgrey: "#cdd3da",
+  darkgray: "#6b737e",
+  darkgrey: "#6b737e",
+  black: "#434b56",
+  charcoal: "#4a525d",
+  brown: "#8f6d55",
+  "red brick": "#9e5c48",
+  brick: "#9e5c48",
+  terracotta: "#a7644f",
+  red: "#98584a",
+  blue: "#6e8ca6",
+  darkblue: "#4d6780",
+  lightblue: "#95b2c9",
+  green: "#6e8a78",
+  yellow: "#d9c48c",
+  orange: "#c4845a",
+};
+
+function parseArchitecturalMaterial(b: DecodedBuilding): {
+  color: THREE.Color;
+  archetype: number;
+  seed: number;
+} {
+  const seed = hash01(
+    Math.round(b.centroidLon * 1e5) * 17 + Math.round(b.centroidLat * 1e5) * 31
+  );
+  const rawCol = b.colour?.trim().toLowerCase() ?? "";
+
+  const col = new THREE.Color(0xdad5cc);
+  let parsedCustom = false;
+  if (rawCol) {
+    if (rawCol in OSM_COLOR_HEX) {
+      col.set(OSM_COLOR_HEX[rawCol]);
+      parsedCustom = true;
+    } else if (/^#[0-9a-f]{3,6}$/i.test(rawCol)) {
+      col.set(rawCol);
+      parsedCustom = true;
+    }
+  }
+
+  // Classify architectural archetype:
+  // 0 = glass curtain-wall tower, 1 = modern mid-rise office, 2 = heritage masonry/brick,
+  // 3 = large civic/podium hall, 4 = rooftop HVAC penthouse
+  let archetype = 1;
+  const isGlassHue =
+    rawCol.includes("blue") ||
+    rawCol.includes("silver") ||
+    rawCol.includes("black") ||
+    rawCol === "#5a81a0";
+  const isMasonryHue =
+    rawCol.includes("brick") ||
+    rawCol.includes("brown") ||
+    rawCol.includes("beige") ||
+    rawCol.includes("tan") ||
+    rawCol.includes("red") ||
+    rawCol === "#bd8161" ||
+    rawCol === "#85552e" ||
+    rawCol === "#eecfaf";
+
+  if (b.heightMeters >= 44 || (b.heightMeters >= 24 && isGlassHue)) {
+    archetype = 0;
+  } else if (b.areaSqM > 2600 && b.heightMeters < 32) {
+    archetype = 3;
+  } else if (b.heightMeters < 22 || isMasonryHue) {
+    archetype = 2;
+  }
+
+  if (!parsedCustom) {
+    if (archetype === 0) {
+      const glassTones = ["#6c889e", "#5b778e", "#7e95a8", "#506478", "#8aa2b2"];
+      col.set(glassTones[Math.floor(seed * glassTones.length) % glassTones.length]);
+    } else if (archetype === 2) {
+      const heritageTones = ["#d2c5b4", "#c4a78c", "#b88f74", "#dbd3c5", "#ab7a62"];
+      col.set(
+        heritageTones[Math.floor(seed * heritageTones.length) % heritageTones.length]
+      );
+    } else if (archetype === 3) {
+      const civicTones = ["#d6d2c9", "#c8c5bd", "#dedbd2"];
+      col.set(civicTones[Math.floor(seed * civicTones.length) % civicTones.length]);
+    } else {
+      const midTones = ["#d9d6cf", "#c7cbd1", "#cfc8bc", "#b9c0c8", "#e0ddd6"];
+      col.set(midTones[Math.floor(seed * midTones.length) % midTones.length]);
+    }
+  } else {
+    // Gently desaturate raw OSM colours for photorealistic coherence
+    const hsl = { h: 0, s: 0, l: 0 };
+    col.getHSL(hsl);
+    col.setHSL(hsl.h, Math.min(0.42, hsl.s * 0.72), Math.max(0.24, Math.min(0.84, hsl.l)));
+  }
+
+  return { color: col, archetype, seed };
+}
+
+function prepareBuildingGeometry(
+  rawGeo: THREE.BufferGeometry,
+  color: THREE.Color,
+  baseZ: number,
+  roofZ: number,
+  seed: number,
+  archetype: number
+): THREE.BufferGeometry {
+  const geo = rawGeo.index ? rawGeo.toNonIndexed() : rawGeo;
+  if (geo !== rawGeo) rawGeo.dispose();
+  geo.deleteAttribute("uv");
+  if (!geo.getAttribute("normal")) {
+    geo.computeVertexNormals();
+  }
+
+  const pos = geo.getAttribute("position");
+  const count = pos.count;
+  const colorArr = new Float32Array(count * 3);
+  const dataArr = new Float32Array(count * 4);
+
+  for (let i = 0; i < count; i++) {
+    const i3 = i * 3;
+    colorArr[i3] = color.r;
+    colorArr[i3 + 1] = color.g;
+    colorArr[i3 + 2] = color.b;
+
+    const i4 = i * 4;
+    dataArr[i4] = baseZ;
+    dataArr[i4 + 1] = roofZ;
+    dataArr[i4 + 2] = seed;
+    dataArr[i4 + 3] = archetype;
+  }
+
+  geo.setAttribute("color", new THREE.BufferAttribute(colorArr, 3));
+  geo.setAttribute("aBuildingData", new THREE.BufferAttribute(dataArr, 4));
+  return geo;
+}
+
+function buildTreeCanopyGeometry(): THREE.BufferGeometry {
+  const lobes: Array<{ r: number; x: number; y: number; z: number; sx: number; sy: number; sz: number }> = [
+    { r: 2.55, x: 0, y: 0, z: 5.5, sx: 1.05, sy: 1.05, sz: 0.92 },
+    { r: 2.0, x: 1.15, y: 0.75, z: 4.9, sx: 1.0, sy: 0.95, sz: 0.85 },
+    { r: 1.95, x: -1.1, y: -0.65, z: 5.1, sx: 0.95, sy: 1.05, sz: 0.88 },
+  ];
+
+  const parts: THREE.BufferGeometry[] = [];
+  for (const l of lobes) {
+    const raw = new THREE.IcosahedronGeometry(l.r, 1);
+    const g = raw.index ? raw.toNonIndexed() : raw;
+    if (g !== raw) raw.dispose();
+    g.deleteAttribute("uv");
+    g.scale(l.sx, l.sy, l.sz);
+    g.translate(l.x, l.y, l.z);
+    g.computeVertexNormals();
+
+    const pos = g.getAttribute("position");
+    const colArr = new Float32Array(pos.count * 3);
+    for (let i = 0; i < pos.count; i++) {
+      const z = pos.getZ(i);
+      const shade = Math.max(0.62, Math.min(1.08, 0.62 + ((z - 3.0) / 5.0) * 0.46));
+      colArr[i * 3] = shade;
+      colArr[i * 3 + 1] = shade;
+      colArr[i * 3 + 2] = shade;
+    }
+    g.setAttribute("color", new THREE.BufferAttribute(colArr, 3));
+    parts.push(g);
+  }
+
+  const merged = mergeGeometries(parts, false);
+  for (const p of parts) p.dispose();
+  return merged ?? new THREE.IcosahedronGeometry(2.8, 1);
 }
 
 export function createCartoonBuildingsLayer(
@@ -145,13 +368,15 @@ export function createCartoonBuildingsLayer(
   let originCenter: [number, number] = initialCenter;
   let origin = maplibregl.MercatorCoordinate.fromLngLat(originCenter, 0);
   let meterScale = origin.meterInMercatorCoordinateUnits();
+  // Right-handed ENU local coordinates: +X = East, +Y = North, +Z = Up
   let modelMatrix = new THREE.Matrix4()
     .makeTranslation(origin.x, origin.y, 0)
-    .scale(new THREE.Vector3(meterScale, meterScale, meterScale));
+    .scale(new THREE.Vector3(meterScale, -meterScale, meterScale));
 
-  const hemiLight = new THREE.HemisphereLight(0xffffff, 0xd8dee6, 1.75);
-  const sunLight = new THREE.DirectionalLight(0xfffdf7, 1.65);
-  sunLight.position.set(160, -220, 320);
+  const hemiLight = new THREE.HemisphereLight(0xeef5fc, 0xcfd6df, 1.55);
+  hemiLight.position.set(0, 0, 1);
+  const sunLight = new THREE.DirectionalLight(0xfffdf6, 1.65);
+  sunLight.position.set(160, 220, 320);
   sunLight.castShadow = true;
   sunLight.shadow.mapSize.set(2048, 2048);
   sunLight.shadow.camera.near = 20;
@@ -160,25 +385,26 @@ export function createCartoonBuildingsLayer(
   sunLight.shadow.camera.right = 1050;
   sunLight.shadow.camera.top = 1050;
   sunLight.shadow.camera.bottom = -1050;
-  sunLight.shadow.bias = -0.0006;
-  sunLight.shadow.normalBias = 0;
+  sunLight.shadow.bias = -0.0002;
+  sunLight.shadow.normalBias = 0.7;
+  sunLight.shadow.radius = 2.5;
   scene.add(hemiLight);
   scene.add(sunLight);
   scene.add(sunLight.target);
 
-  // Ground shadow catcher (side: DoubleSide obligatoire car l'espace Mercator MapLibre est inversé en Y)
+  // Ground shadow catcher in right-handed ENU (+Z up)
   const shadowPlaneGeo = new THREE.PlaneGeometry(3200, 3200);
   const shadowPlaneMat = new THREE.ShadowMaterial({
     color: 0x0f172a,
-    opacity: 0.36,
-    side: THREE.DoubleSide,
+    opacity: 0.34,
+    side: THREE.FrontSide,
     depthWrite: false,
     polygonOffset: true,
     polygonOffsetFactor: -4,
     polygonOffsetUnits: -4,
   });
   const shadowPlane = new THREE.Mesh(shadowPlaneGeo, shadowPlaneMat);
-  shadowPlane.position.set(0, 0, 0.25);
+  shadowPlane.position.set(0, 0, 0.2);
   shadowPlane.receiveShadow = true;
   shadowPlane.frustumCulled = false;
   shadowPlane.renderOrder = 2;
@@ -232,54 +458,259 @@ export function createCartoonBuildingsLayer(
   let camFocusX = 0;
   let camFocusY = 0;
 
-  const whiteMaterial = new THREE.MeshLambertMaterial({
+  const shaderUniforms = {
+    uSunDir: { value: new THREE.Vector3(0.4, 0.4, 0.8) },
+    uCameraPos: { value: new THREE.Vector3(0, -400, 500) },
+    uSkyColor: { value: new THREE.Color(0x8ec0ec) },
+    uHorizonColor: { value: new THREE.Color(0xdce8f2) },
+    uFogColor: { value: new THREE.Color(0xe5e6e1) },
+    uSunColor: { value: new THREE.Color(0xfffdf6) },
+    uNightFactor: { value: 0 },
+    uOccupancyFactor: { value: 0.25 },
+    uFocusPos: { value: new THREE.Vector2(0, 0) },
+  };
+
+  const buildingMaterial = new THREE.MeshLambertMaterial({
     color: 0xffffff,
-    side: THREE.DoubleSide,
-    shadowSide: THREE.DoubleSide,
+    vertexColors: true,
+    side: THREE.FrontSide,
+    shadowSide: THREE.FrontSide,
     polygonOffset: true,
-    polygonOffsetFactor: 2,
-    polygonOffsetUnits: 2,
+    polygonOffsetFactor: 1,
+    polygonOffsetUnits: 1,
   });
+  buildingMaterial.customProgramCacheKey = () => "realistic-arch-buildings-v1";
+  buildingMaterial.onBeforeCompile = (shader) => {
+    Object.assign(shader.uniforms, shaderUniforms);
+
+    shader.vertexShader = shader.vertexShader
+      .replace(
+        "#include <common>",
+        `#include <common>
+attribute vec4 aBuildingData;
+varying vec3 vWorldPos;
+varying vec3 vObjNormal;
+varying vec4 vBuildingData;`
+      )
+      .replace(
+        "#include <begin_vertex>",
+        `#include <begin_vertex>
+vWorldPos = position;
+vObjNormal = normalize(objectNormal);
+vBuildingData = aBuildingData;`
+      );
+
+    shader.fragmentShader = shader.fragmentShader
+      .replace(
+        "#include <common>",
+        `#include <common>
+uniform vec3 uSunDir;
+uniform vec3 uCameraPos;
+uniform vec3 uSkyColor;
+uniform vec3 uHorizonColor;
+uniform vec3 uFogColor;
+uniform vec3 uSunColor;
+uniform float uNightFactor;
+uniform float uOccupancyFactor;
+uniform vec2 uFocusPos;
+varying vec3 vWorldPos;
+varying vec3 vObjNormal;
+varying vec4 vBuildingData;
+
+float bHash21(vec2 p) {
+  vec3 p3 = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973));
+  p3 += dot(p3, p3.yzx + 33.33);
+  return fract((p3.x + p3.y) * p3.z);
+}`
+      )
+      .replace(
+        "#include <emissivemap_fragment>",
+        `#include <emissivemap_fragment>
+vec3 nrm = normalize(vObjNormal);
+float baseZ = vBuildingData.x;
+float roofZ = vBuildingData.y;
+float bSeed = vBuildingData.z;
+float archetype = vBuildingData.w;
+float bHeight = max(2.0, roofZ - baseZ);
+float hLocal = max(0.0, vWorldPos.z - baseZ);
+float isRoof = smoothstep(0.65, 0.88, abs(nrm.z));
+
+// Coordinate along facade wall using dominant horizontal normal axis
+float uFacade = abs(nrm.x) > abs(nrm.y) ? vWorldPos.y : vWorldPos.x;
+float wallId = floor(dot(abs(nrm.xy), vec2(1.0, 2.0)) + bSeed * 13.0);
+
+// Contact AO near street level and roof parapet band
+float groundAO = mix(0.74, 1.0, smoothstep(0.0, 12.0, vWorldPos.z));
+float roofEdgeDist = roofZ - vWorldPos.z;
+float parapetBand = 1.0 - smoothstep(0.45, 0.85, roofEdgeDist);
+
+if (isRoof > 0.5) {
+  // Architectural roof membrane / gravel texture
+  float gNoise = bHash21(floor(vWorldPos.xy * 0.75) + bSeed * 19.0);
+  vec3 roofTone = archetype > 3.5
+    ? vec3(0.28, 0.30, 0.34)
+    : mix(vec3(0.40, 0.41, 0.43), vec3(0.56, 0.55, 0.53), gNoise);
+  diffuseColor.rgb = mix(diffuseColor.rgb * 0.58, roofTone, 0.65);
+} else if (archetype > 3.5) {
+  // Rooftop HVAC penthouse louvers
+  float louver = step(0.45, fract(hLocal * 2.1));
+  diffuseColor.rgb *= mix(0.72, 0.92, louver);
+} else {
+  // Floor & bay fenestration grid adapted per archetype
+  float floorH = archetype < 0.5 ? 3.55 : (archetype < 1.5 ? 3.45 : (archetype < 2.5 ? 3.25 : 4.2));
+  float bayW = archetype < 0.5 ? 2.4 : (archetype < 1.5 ? 2.7 : (archetype < 2.5 ? 2.6 : 4.0));
+  float isGroundShop = step(hLocal, 4.0) * (1.0 - step(1.0, baseZ));
+
+  float floorIdx = floor(hLocal / floorH);
+  float fy = fract(hLocal / floorH);
+  float bayIdx = floor(uFacade / bayW);
+  float fx = fract(uFacade / bayW);
+
+  float winMask = 0.0;
+  float mullionMask = 0.0;
+  if (archetype < 0.5) {
+    // Glass curtain-wall tower
+    float vSpan = smoothstep(0.12, 0.16, fy) * (1.0 - smoothstep(0.86, 0.90, fy));
+    float hSpan = smoothstep(0.07, 0.11, fx) * (1.0 - smoothstep(0.89, 0.93, fx));
+    winMask = vSpan * hSpan;
+    mullionMask = 1.0 - winMask;
+  } else if (archetype < 1.5) {
+    // Contemporary ribbon-window office
+    float vSpan = smoothstep(0.26, 0.31, fy) * (1.0 - smoothstep(0.80, 0.85, fy));
+    float hSpan = smoothstep(0.08, 0.13, fx) * (1.0 - smoothstep(0.87, 0.92, fx));
+    winMask = vSpan * hSpan;
+  } else if (archetype < 2.5) {
+    // Heritage masonry punched windows
+    float vSpan = smoothstep(0.24, 0.29, fy) * (1.0 - smoothstep(0.76, 0.81, fy));
+    float hSpan = smoothstep(0.24, 0.29, fx) * (1.0 - smoothstep(0.71, 0.76, fx));
+    winMask = vSpan * hSpan;
+  } else {
+    // Large civic / podium colonnade
+    float vSpan = smoothstep(0.20, 0.26, fy) * (1.0 - smoothstep(0.82, 0.88, fy));
+    float hSpan = smoothstep(0.16, 0.22, fx) * (1.0 - smoothstep(0.78, 0.84, fx));
+    winMask = vSpan * hSpan;
+  }
+
+  // Shopfront glazing at street level
+  if (isGroundShop > 0.5) {
+    float gV = smoothstep(0.10, 0.16, fy) * (1.0 - smoothstep(0.86, 0.92, fy));
+    float gH = smoothstep(0.06, 0.10, fx) * (1.0 - smoothstep(0.90, 0.94, fx));
+    winMask = max(winMask, gV * gH * 0.92);
+  }
+
+  // Zero out windows on top parapet edge and very top slice
+  winMask *= (1.0 - parapetBand) * step(hLocal, bHeight - 0.35);
+
+  float paneRand = bHash21(vec2(bayIdx + wallId * 11.0, floorIdx + bSeed * 97.0));
+  float floorLit = bHash21(vec2(floorIdx + bSeed * 53.0, bSeed * 19.0));
+
+  // Glass vs solid cladding albedo
+  vec3 darkGlass = mix(vec3(0.08, 0.13, 0.19), vec3(0.15, 0.22, 0.29), paneRand);
+  vec3 wallColor = diffuseColor.rgb * groundAO;
+  if (archetype < 0.5) {
+    wallColor *= mix(0.62, 0.78, mullionMask);
+  }
+  // Subtle masonry variation per floor
+  wallColor *= (0.94 + 0.08 * bHash21(vec2(floorIdx, bSeed * 41.0)));
+  diffuseColor.rgb = mix(wallColor, darkGlass, winMask * 0.88);
+
+  // Daytime / golden-hour sky Fresnel + directional solar glint on glass
+  vec3 viewDir = normalize(uCameraPos - vWorldPos);
+  float fresnel = pow(1.0 - max(dot(nrm, viewDir), 0.0), 3.0);
+  vec3 reflDir = reflect(-viewDir, nrm);
+  float skyFactor = clamp(reflDir.z * 0.5 + 0.5, 0.0, 1.0);
+  vec3 skyRefl = mix(uHorizonColor, uSkyColor, skyFactor);
+  float dayVisibility = 1.0 - uNightFactor * 0.72;
+  totalEmissiveRadiance += skyRefl * (0.14 + 0.55 * fresnel) * winMask * dayVisibility;
+
+  float sunSpec = pow(max(dot(reflDir, normalize(uSunDir)), 0.0), 28.0);
+  totalEmissiveRadiance += uSunColor * sunSpec * 0.65 * winMask * (1.0 - uNightFactor);
+
+  // Nighttime lit windows (Kelvin warmth + floor correlation + street-level shopfronts)
+  float litChance = mix(uOccupancyFactor * 0.78, uOccupancyFactor * 1.05, floorLit);
+  float isLit = step(1.0 - litChance, paneRand);
+  if (isGroundShop > 0.5) {
+    isLit = max(isLit, step(0.42, paneRand));
+  }
+  vec3 kelvinWarm = vec3(1.0, 0.74, 0.40);   // ~2700K
+  vec3 kelvinNeutral = vec3(1.0, 0.89, 0.72); // ~3500K
+  vec3 kelvinCool = vec3(0.80, 0.90, 1.0);   // ~5000K
+  float tempHash = bHash21(vec2(bayIdx * 3.0 + bSeed * 71.0, floorIdx * 5.0));
+  vec3 lampColor = tempHash < 0.55
+    ? mix(kelvinWarm, kelvinNeutral, tempHash / 0.55)
+    : mix(kelvinNeutral, kelvinCool, (tempHash - 0.55) / 0.45);
+  if (isGroundShop > 0.5) lampColor = mix(kelvinWarm, kelvinNeutral, 0.35);
+
+  float nightGlow = uNightFactor * winMask * isLit * (isGroundShop > 0.5 ? 1.45 : 1.05);
+  totalEmissiveRadiance += lampColor * nightGlow;
+}
+
+if (uNightFactor > 0.01) {
+  // Gently dim non-lit architectural surfaces at night so lit windows read crisply
+  diffuseColor.rgb *= mix(1.0, 0.72, uNightFactor);
+}`
+      )
+      .replace(
+        "#include <opaque_fragment>",
+        `float distFromFocus = length(vWorldPos.xy - uFocusPos);
+float aerialFog = smoothstep(550.0, 1500.0, distFromFocus) * 0.38;
+outgoingLight = mix(outgoingLight, uFogColor, aerialFog);
+#include <opaque_fragment>`
+      );
+  };
 
   const edgeMaterial = new THREE.LineBasicMaterial({
     color: 0x64748b,
     transparent: true,
-    opacity: 0.72,
+    opacity: 0.12,
     depthFunc: THREE.LessEqualDepth,
   });
 
   let mergedBuildingMesh: THREE.Mesh | null = null;
   let mergedEdgeLines: THREE.LineSegments | null = null;
 
-  // Instanced 3D Trees
-  const trunkGeo = new THREE.CylinderGeometry(0.45, 0.7, 3.4, 6);
+  // Instanced 3D Trees (tapered trunk + multi-lobe organic canopy, shadow-casting)
+  const trunkGeo = new THREE.CylinderGeometry(0.28, 0.52, 3.2, 6);
   trunkGeo.rotateX(Math.PI / 2);
-  trunkGeo.translate(0, 0, 1.7);
-  const trunkMat = new THREE.MeshLambertMaterial({ color: 0x8b6f56 });
+  trunkGeo.translate(0, 0, 1.6);
+  const trunkMat = new THREE.MeshLambertMaterial({
+    color: 0x7a5c44,
+    side: THREE.FrontSide,
+    shadowSide: THREE.FrontSide,
+  });
   const trunkInstanced = new THREE.InstancedMesh(
     trunkGeo,
     trunkMat,
     MAX_TREES
   );
   trunkInstanced.count = 0;
+  trunkInstanced.castShadow = true;
+  trunkInstanced.receiveShadow = true;
   trunkInstanced.frustumCulled = false;
 
-  const canopyGeo = new THREE.IcosahedronGeometry(3.2, 1);
-  canopyGeo.translate(0, 0, 5.4);
-  const canopyMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
+  const canopyGeo = buildTreeCanopyGeometry();
+  const canopyMat = new THREE.MeshLambertMaterial({
+    color: 0xffffff,
+    vertexColors: true,
+    side: THREE.FrontSide,
+    shadowSide: THREE.FrontSide,
+  });
   const canopyInstanced = new THREE.InstancedMesh(
     canopyGeo,
     canopyMat,
     MAX_TREES
   );
   canopyInstanced.count = 0;
+  canopyInstanced.castShadow = true;
+  canopyInstanced.receiveShadow = true;
   canopyInstanced.frustumCulled = false;
 
   const treePalette = [
-    new THREE.Color(0x6ab461),
-    new THREE.Color(0x7ac36f),
-    new THREE.Color(0x5ca354),
-    new THREE.Color(0x88cc7c),
+    new THREE.Color(0x528f48),
+    new THREE.Color(0x63a157),
+    new THREE.Color(0x477d40),
+    new THREE.Color(0x70ad63),
+    new THREE.Color(0x6c9c4e),
   ];
 
   scene.add(trunkInstanced);
@@ -302,13 +733,15 @@ export function createCartoonBuildingsLayer(
     selectedBuildingsSignature = "";
   }
 
-  // Native z=14 unclipped building cache
+  // Native z=14 unclipped building & road cache
   let tileUrlTemplate: string | null = null;
   let tileJsonPromise: Promise<string | null> | null = null;
   const loadedTileKeys = new Set<string>();
   const loadingTileKeys = new Set<string>();
   const decodedBuildings: DecodedBuilding[] = [];
   const seenBuildingKeys = new Set<string>();
+  const decodedRoadSegments: RoadSegmentItem[] = [];
+  const seenRoadKeys = new Set<string>();
 
   async function resolveTileTemplate(): Promise<string | null> {
     if (tileUrlTemplate) return tileUrlTemplate;
@@ -349,8 +782,7 @@ export function createCartoonBuildingsLayer(
         >[0]
       );
 
-      // Extract walkable road centerlines from the same z=14 tile to filter road shelters
-      const roadSegs: [number[], number[]][] = [];
+      const tileRoadSegs: RoadSegmentItem[] = [];
       const tLayer = tile.layers.transportation;
       if (tLayer) {
         for (let i = 0; i < tLayer.length; i++) {
@@ -367,7 +799,25 @@ export function createCartoonBuildingsLayer(
                 : [];
           for (const line of lines) {
             for (let li = 0; li < line.length - 1; li++) {
-              roadSegs.push([line[li], line[li + 1]]);
+              const a = line[li];
+              const b = line[li + 1];
+              const segItem: RoadSegmentItem = {
+                ax: a[0],
+                ay: a[1],
+                bx: b[0],
+                by: b[1],
+                minLon: Math.min(a[0], b[0]),
+                maxLon: Math.max(a[0], b[0]),
+                minLat: Math.min(a[1], b[1]),
+                maxLat: Math.max(a[1], b[1]),
+                cls,
+              };
+              tileRoadSegs.push(segItem);
+              const rKey = `${Math.round(a[0] * 1e5)}_${Math.round(a[1] * 1e5)}_${Math.round(b[0] * 1e5)}_${Math.round(b[1] * 1e5)}`;
+              if (!seenRoadKeys.has(rKey)) {
+                seenRoadKeys.add(rKey);
+                decodedRoadSegments.push(segItem);
+              }
             }
           }
         }
@@ -381,11 +831,14 @@ export function createCartoonBuildingsLayer(
           if (props?.hide_3d === true || props?.hide_3d === 1) continue;
 
           const rawBase = Number(props?.render_min_height ?? 0);
-          if (Number.isFinite(rawBase) && rawBase >= 3) continue;
-          const baseMeters = Number.isFinite(rawBase) ? rawBase : 0;
+          const baseMeters = Number.isFinite(rawBase) ? Math.max(0, rawBase) : 0;
 
           const rawHeight = Number(props?.render_height ?? 12);
           const heightMeters = Number.isFinite(rawHeight) ? rawHeight : 12;
+          if (heightMeters - baseMeters < 2.5) continue;
+
+          const colour =
+            typeof props?.colour === "string" ? props.colour : undefined;
 
           const gj = bf.toGeoJSON(x, y, SOURCE_ZOOM);
           const g = gj.geometry;
@@ -398,24 +851,35 @@ export function createCartoonBuildingsLayer(
 
           for (const poly of polys) {
             if (!poly.length || poly[0].length < 3) continue;
-            const centroid = getRingCentroid(poly[0]);
-            if (!centroid || distanceMeters(coverageCenter, centroid) > CITY_RADIUS_METERS) continue;
+            const info = getRingInfo(poly[0]);
+            if (!info) continue;
+            const { centroid } = info;
+            if (distanceMeters(coverageCenter, centroid) > CITY_RADIUS_METERS) continue;
 
             const areaSqM = ringAreaApproxSqMeters(poly[0]);
-            if (heightMeters <= 5.5 && areaSqM < 120 && roadSegs.length > 0) {
+            if (
+              baseMeters < 1 &&
+              heightMeters <= 5.5 &&
+              areaSqM < 120 &&
+              tileRoadSegs.length > 0
+            ) {
               let onRoad = false;
-              for (const [ra, rb] of roadSegs) {
+              for (const rs of tileRoadSegs) {
                 if (
-                  Math.max(ra[0], rb[0]) + 0.0001 < centroid[0] ||
-                  Math.min(ra[0], rb[0]) - 0.0001 > centroid[0] ||
-                  Math.max(ra[1], rb[1]) + 0.0001 < centroid[1] ||
-                  Math.min(ra[1], rb[1]) - 0.0001 > centroid[1]
+                  rs.maxLon + 0.0001 < centroid[0] ||
+                  rs.minLon - 0.0001 > centroid[0] ||
+                  rs.maxLat + 0.0001 < centroid[1] ||
+                  rs.minLat - 0.0001 > centroid[1]
                 ) {
                   continue;
                 }
                 if (
-                  pointToSegmentDistSqMeters(centroid[0], centroid[1], ra, rb) <=
-                  ROAD_CLEARANCE_METERS_SQ
+                  pointToSegmentDistSqMeters(
+                    centroid[0],
+                    centroid[1],
+                    [rs.ax, rs.ay],
+                    [rs.bx, rs.by]
+                  ) <= ROAD_CLEARANCE_METERS_SQ
                 ) {
                   onRoad = true;
                   break;
@@ -426,7 +890,7 @@ export function createCartoonBuildingsLayer(
 
             const bKey = `${Math.round(centroid[0] * 1e5)}_${Math.round(
               centroid[1] * 1e5
-            )}_${Math.round(heightMeters)}_${poly[0].length}`;
+            )}_${Math.round(baseMeters)}_${Math.round(heightMeters)}_${poly[0].length}`;
             if (seenBuildingKeys.has(bKey)) continue;
             seenBuildingKeys.add(bKey);
 
@@ -434,9 +898,15 @@ export function createCartoonBuildingsLayer(
               key: bKey,
               centroidLon: centroid[0],
               centroidLat: centroid[1],
+              minLon: info.minLon,
+              maxLon: info.maxLon,
+              minLat: info.minLat,
+              maxLat: info.maxLat,
               rings: poly,
               heightMeters,
               baseMeters,
+              areaSqM,
+              colour,
             });
           }
         }
@@ -498,9 +968,10 @@ export function createCartoonBuildingsLayer(
     return false;
   }
 
+  // Right-handed ENU (+X East, +Y North) in meters from origin
   function lngLatToMeters(lon: number, lat: number): [number, number] {
     const mc = maplibregl.MercatorCoordinate.fromLngLat([lon, lat], 0);
-    return [(mc.x - origin.x) / meterScale, (mc.y - origin.y) / meterScale];
+    return [(mc.x - origin.x) / meterScale, (origin.y - mc.y) / meterScale];
   }
 
   function ringToMeterPoints(ring: number[][]): THREE.Vector2[] {
@@ -516,7 +987,6 @@ export function createCartoonBuildingsLayer(
       const coord = ring[i];
       if (coord.length < 2) continue;
       const [mx, my] = lngLatToMeters(coord[0], coord[1]);
-      // Skip micro-duplicate vertices (< 0.15m) that can break earcut triangulation
       if (pts.length > 0) {
         const prev = pts[pts.length - 1];
         if (Math.hypot(mx - prev.x, my - prev.y) < 0.15) continue;
@@ -552,22 +1022,53 @@ export function createCartoonBuildingsLayer(
 
     const depth = Math.max(2, b.heightMeters - b.baseMeters);
     const baseZ = Math.max(0, b.baseMeters);
+    const roofZ = baseZ + depth;
 
-    const geometry = new THREE.ExtrudeGeometry(shape, {
+    const rawGeo = new THREE.ExtrudeGeometry(shape, {
       depth,
       bevelEnabled: false,
       curveSegments: 1,
     });
-    geometry.deleteAttribute("uv");
-
     if (baseZ > 0) {
-      geometry.translate(0, 0, baseZ);
+      rawGeo.translate(0, 0, baseZ);
     }
 
-    const edgesGeo = new THREE.EdgesGeometry(geometry, 15);
-    geometryCache.set(b.key, { building: geometry, edges: edgesGeo });
-    buildingGeos.push(geometry);
+    const { color, archetype, seed } = parseArchitecturalMaterial(b);
+    const edgesGeo = new THREE.EdgesGeometry(rawGeo, 24);
     edgeGeos.push(edgesGeo);
+
+    const prepared = prepareBuildingGeometry(
+      rawGeo,
+      color,
+      baseZ,
+      roofZ,
+      seed,
+      archetype
+    );
+    buildingGeos.push(prepared);
+
+    // Rooftop mechanical penthouse / HVAC volume on mid-to-tall flat buildings
+    if (b.heightMeters >= 16 && b.areaSqM >= 220 && baseZ < 2) {
+      const [cx, cy] = lngLatToMeters(b.centroidLon, b.centroidLat);
+      if (pointInRing(b.centroidLon, b.centroidLat, b.rings[0])) {
+        const pW = Math.min(11, Math.max(4.5, Math.sqrt(b.areaSqM) * 0.24));
+        const pD = Math.min(9, Math.max(4.0, pW * 0.78));
+        const pH = b.heightMeters >= 45 ? 3.8 : 2.6;
+        const pentRaw = new THREE.BoxGeometry(pW, pD, pH);
+        pentRaw.rotateZ(seed * Math.PI);
+        pentRaw.translate(cx, cy, roofZ + pH * 0.5);
+        const pentColor = new THREE.Color(0x5b636e);
+        const pentGeo = prepareBuildingGeometry(
+          pentRaw,
+          pentColor,
+          roofZ,
+          roofZ + pH,
+          seed,
+          4.0
+        );
+        buildingGeos.push(pentGeo);
+      }
+    }
   }
 
   function disposeMergedBuildings() {
@@ -581,6 +1082,45 @@ export function createCartoonBuildingsLayer(
       mergedEdgeLines.geometry.dispose();
       mergedEdgeLines = null;
     }
+  }
+
+  function isPointInsideBuilding(lon: number, lat: number): boolean {
+    const pad = 0.00002;
+    for (const b of decodedBuildings) {
+      if (
+        lon < b.minLon - pad ||
+        lon > b.maxLon + pad ||
+        lat < b.minLat - pad ||
+        lat > b.maxLat + pad
+      ) {
+        continue;
+      }
+      if (pointInRing(lon, lat, b.rings[0])) return true;
+    }
+    return false;
+  }
+
+  function minDistSqToRoads(lon: number, lat: number): number {
+    const pad = 0.00018;
+    let best = Infinity;
+    for (const rs of decodedRoadSegments) {
+      if (
+        lon < rs.minLon - pad ||
+        lon > rs.maxLon + pad ||
+        lat < rs.minLat - pad ||
+        lat > rs.maxLat + pad
+      ) {
+        continue;
+      }
+      const dSq = pointToSegmentDistSqMeters(
+        lon,
+        lat,
+        [rs.ax, rs.ay],
+        [rs.bx, rs.by]
+      );
+      if (dSq < best) best = dSq;
+    }
+    return best;
   }
 
   function syncTrees(
@@ -618,14 +1158,65 @@ export function createCartoonBuildingsLayer(
       "water",
       "road-fill-major",
       "road-fill-minor",
-      "road-casing-major",
-      "road-casing-minor",
+      "pedestrian-paving",
     ].filter((id) => Boolean(map.getLayer(id)));
 
     const dummy = new THREE.Object3D();
     let treeCount = 0;
     const placedKeys = new Set<string>();
+    const placedMeters: Array<[number, number]> = [];
 
+    const tryPlaceTree = (
+      lon: number,
+      lat: number,
+      seed: number,
+      scaleMin: number,
+      scaleRange: number,
+      minSpacingMeters: number
+    ) => {
+      if (treeCount >= MAX_TREES) return;
+      if (isPointInsideBuilding(lon, lat)) return;
+
+      if (blockerLayers.length > 0) {
+        const screenPt = map.project([lon, lat]);
+        if (screenPt.x >= 0 && screenPt.y >= 0) {
+          const blocked = map.queryRenderedFeatures(screenPt, {
+            layers: blockerLayers,
+          });
+          if (blocked.length > 0) return;
+        }
+      }
+
+      const tKey = `${Math.round(lon * 1e5)}_${Math.round(lat * 1e5)}`;
+      if (placedKeys.has(tKey)) return;
+
+      const [mx, my] = lngLatToMeters(lon, lat);
+      const minSpSq = minSpacingMeters * minSpacingMeters;
+      for (const [px, py] of placedMeters) {
+        const dx = mx - px;
+        const dy = my - py;
+        if (dx * dx + dy * dy < minSpSq) return;
+      }
+
+      placedKeys.add(tKey);
+      placedMeters.push([mx, my]);
+
+      const scale = scaleMin + hash01(seed + 13) * scaleRange;
+      dummy.position.set(mx, my, 0);
+      dummy.scale.set(scale, scale, scale);
+      dummy.rotation.z = hash01(seed + 19) * Math.PI * 2;
+      dummy.updateMatrix();
+
+      trunkInstanced.setMatrixAt(treeCount, dummy.matrix);
+      canopyInstanced.setMatrixAt(treeCount, dummy.matrix);
+      canopyInstanced.setColorAt(
+        treeCount,
+        treePalette[Math.floor(hash01(seed + 23) * treePalette.length)]
+      );
+      treeCount++;
+    };
+
+    // 1. Park & green-space canopy clusters
     for (const f of greenFeatures) {
       if (treeCount >= MAX_TREES) break;
 
@@ -656,7 +1247,7 @@ export function createCartoonBuildingsLayer(
         const cNorth = Math.min(maxLat, bounds.north);
         if (cWest >= cEast || cSouth >= cNorth) continue;
 
-        const step = 0.00028;
+        const step = 0.00024;
         const startLon = Math.floor(cWest / step) * step;
         const startLat = Math.floor(cSouth / step) * step;
 
@@ -668,34 +1259,64 @@ export function createCartoonBuildingsLayer(
             const jLat = lat + (hash01(seed + 7) - 0.5) * step * 0.7;
 
             if (distanceMeters(coverageCenter, [jLon, jLat]) > CITY_RADIUS_METERS || !pointInRing(jLon, jLat, ring)) continue;
-
-            if (blockerLayers.length > 0) {
-              const screenPt = map.project([jLon, jLat]);
-              const blocked = map.queryRenderedFeatures(screenPt, {
-                layers: blockerLayers,
-              });
-              if (blocked.length > 0) continue;
-            }
-
-            const tKey = `${Math.round(jLon * 1e5)}_${Math.round(jLat * 1e5)}`;
-            if (placedKeys.has(tKey)) continue;
-            placedKeys.add(tKey);
-
-            const [mx, my] = lngLatToMeters(jLon, jLat);
-            const scale = 0.75 + hash01(seed + 13) * 0.6;
-            dummy.position.set(mx, my, 0);
-            dummy.scale.set(scale, scale, scale);
-            dummy.rotation.z = hash01(seed + 19) * Math.PI * 2;
-            dummy.updateMatrix();
-
-            trunkInstanced.setMatrixAt(treeCount, dummy.matrix);
-            canopyInstanced.setMatrixAt(treeCount, dummy.matrix);
-            canopyInstanced.setColorAt(
-              treeCount,
-              treePalette[Math.floor(hash01(seed + 23) * treePalette.length)]
-            );
-            treeCount++;
+            if (minDistSqToRoads(jLon, jLat) < 30) continue;
+            tryPlaceTree(jLon, jLat, seed, 0.85, 0.65, 11);
           }
+        }
+      }
+    }
+
+    // 2. Boulevard & street-alignment trees along major arteries
+    const avenueQuota = Math.min(MAX_TREES, treeCount + 480);
+    for (const rs of decodedRoadSegments) {
+      if (treeCount >= avenueQuota) break;
+      if (!AVENUE_TREE_ROAD_CLASSES.has(rs.cls)) continue;
+      if (
+        rs.maxLon < bounds.west ||
+        rs.minLon > bounds.east ||
+        rs.maxLat < bounds.south ||
+        rs.minLat > bounds.north
+      ) {
+        continue;
+      }
+
+      const mLon = metersPerDegLon((rs.ay + rs.by) * 0.5);
+      const dxM = (rs.bx - rs.ax) * mLon;
+      const dyM = (rs.by - rs.ay) * METERS_PER_DEG_LAT;
+      const segLen = Math.hypot(dxM, dyM);
+      if (segLen < 18) continue;
+
+      const nxM = -dyM / segLen;
+      const nyM = dxM / segLen;
+      const offsetM = 6.9;
+      const steps = Math.floor(segLen / 26);
+
+      for (let si = 1; si <= steps; si++) {
+        if (treeCount >= avenueQuota) break;
+        const t = si / (steps + 1);
+        const midLon = rs.ax + (rs.bx - rs.ax) * t;
+        const midLat = rs.ay + (rs.by - rs.ay) * t;
+
+        for (const sideSign of [-1, 1] as const) {
+          if (treeCount >= avenueQuota) break;
+          const treeLon = midLon + (nxM * offsetM * sideSign) / mLon;
+          const treeLat =
+            midLat + (nyM * offsetM * sideSign) / METERS_PER_DEG_LAT;
+          if (
+            treeLon < bounds.west ||
+            treeLon > bounds.east ||
+            treeLat < bounds.south ||
+            treeLat > bounds.north
+          ) {
+            continue;
+          }
+          // Ensure tree is clear of intersecting roads at corners
+          if (minDistSqToRoads(treeLon, treeLat) < 27) continue;
+          const seed =
+            Math.round(treeLon * 1e5) * 37 +
+            Math.round(treeLat * 1e5) * 13 +
+            sideSign;
+          tryPlaceTree(treeLon, treeLat, seed, 0.72, 0.36, 22);
         }
       }
     }
@@ -707,6 +1328,29 @@ export function createCartoonBuildingsLayer(
     if (canopyInstanced.instanceColor) {
       canopyInstanced.instanceColor.needsUpdate = true;
     }
+  }
+
+  function updateCameraUniform(map: maplibregl.Map) {
+    const center = map.getCenter();
+    const [cx, cy] = lngLatToMeters(center.lng, center.lat);
+    const zoom = map.getZoom();
+    const pitchRad = (map.getPitch() * Math.PI) / 180;
+    const bearingRad = (map.getBearing() * Math.PI) / 180;
+    const canvasHeight = map.getCanvas().clientHeight || 800;
+    const worldPx = 512 * Math.pow(2, zoom);
+    const metersPerPx =
+      (40075016.686 * Math.cos((center.lat * Math.PI) / 180)) / worldPx;
+    const fovRad = 0.6435;
+    const distMeters =
+      ((0.5 * canvasHeight) / Math.tan(fovRad / 2)) * metersPerPx;
+    const horiz = distMeters * Math.sin(pitchRad);
+
+    shaderUniforms.uCameraPos.value.set(
+      cx - horiz * Math.sin(bearingRad),
+      cy - horiz * Math.cos(bearingRad),
+      Math.max(20, distMeters * Math.cos(pitchRad))
+    );
+    shaderUniforms.uFocusPos.value.set(cx, cy);
   }
 
   function syncBuildings(map: maplibregl.Map) {
@@ -779,8 +1423,11 @@ export function createCartoonBuildingsLayer(
         const mergedMeshGeo = mergeGeometries(buildingGeos, false);
         const mergedEdgeGeo = mergeGeometries(edgeGeos, false);
 
+        for (const g of buildingGeos) g.dispose();
+        for (const g of edgeGeos) g.dispose();
+
         if (mergedMeshGeo) {
-          mergedBuildingMesh = new THREE.Mesh(mergedMeshGeo, whiteMaterial);
+          mergedBuildingMesh = new THREE.Mesh(mergedMeshGeo, buildingMaterial);
           mergedBuildingMesh.castShadow = true;
           mergedBuildingMesh.receiveShadow = true;
           mergedBuildingMesh.renderOrder = 0;
@@ -796,15 +1443,6 @@ export function createCartoonBuildingsLayer(
       }
 
       selectedBuildingsSignature = selection;
-      // Evict after merging so geometries used by this build stay alive throughout it.
-      while (geometryCache.size > MAX_CACHED_BUILDING_GEOMETRIES) {
-        const oldest = geometryCache.keys().next().value;
-        if (oldest === undefined) break;
-        const entry = geometryCache.get(oldest)!;
-        entry.building.dispose();
-        entry.edges.dispose();
-        geometryCache.delete(oldest);
-      }
     }
 
     const mapBounds = map.getBounds();
@@ -836,7 +1474,8 @@ export function createCartoonBuildingsLayer(
   }
 
   function applySunTransform() {
-    shadowPlane.position.set(camFocusX, camFocusY, 0.25);
+    shadowPlane.position.set(camFocusX, camFocusY, 0.2);
+    shaderUniforms.uFocusPos.value.set(camFocusX, camFocusY);
 
     if (!currentSunState) {
       sunGroup.visible = false;
@@ -845,7 +1484,7 @@ export function createCartoonBuildingsLayer(
     }
 
     const {
-      directionVector,
+      enuDirectionVector,
       altitudeDeg,
       sunColorHex,
       sunIntensity,
@@ -853,14 +1492,18 @@ export function createCartoonBuildingsLayer(
       ambientGroundHex,
       ambientIntensity,
       shadowOpacity,
+      skyColorHex,
+      horizonColorHex,
+      fogColorHex,
+      nightFactor,
+      occupancyFactor,
     } = currentSunState;
 
-    // Garder la lumière directionnelle légèrement au-dessus de l'horizon pour les ombres rasantes
     const lightDist = 1100;
-    const clampedLightZ = Math.max(0.08, directionVector.z);
+    const clampedLightZ = Math.max(0.08, enuDirectionVector.z);
     sunLight.position.set(
-      camFocusX + directionVector.x * lightDist,
-      camFocusY + directionVector.y * lightDist,
+      camFocusX + enuDirectionVector.x * lightDist,
+      camFocusY + enuDirectionVector.y * lightDist,
       clampedLightZ * lightDist
     );
     sunLight.target.position.set(camFocusX, camFocusY, 0);
@@ -877,17 +1520,25 @@ export function createCartoonBuildingsLayer(
     shadowPlane.visible = isEnabled && is3DVisible && altitudeDeg > -2;
     shadowPlaneMat.opacity = shadowOpacity;
 
-    const isNight = currentSunState.phase === "night";
-    whiteMaterial.color.setHex(isNight ? 0x64748b : 0xffffff);
-    edgeMaterial.color.setHex(isNight ? 0x94a3b8 : 0x64748b);
+    edgeMaterial.color.setHex(nightFactor > 0.5 ? 0x94a3b8 : 0x475569);
+    edgeMaterial.opacity = 0.12 - nightFactor * 0.07;
 
-    // Positionner l'astre 3D visible selon le vecteur solaire réel
+    shaderUniforms.uSunDir.value
+      .set(enuDirectionVector.x, enuDirectionVector.y, clampedLightZ)
+      .normalize();
+    shaderUniforms.uSkyColor.value.set(skyColorHex);
+    shaderUniforms.uHorizonColor.value.set(horizonColorHex);
+    shaderUniforms.uFogColor.value.set(fogColorHex);
+    shaderUniforms.uSunColor.value.set(sunColorHex);
+    shaderUniforms.uNightFactor.value = nightFactor;
+    shaderUniforms.uOccupancyFactor.value = occupancyFactor;
+
     if (isEnabled && is3DVisible && altitudeDeg > -3) {
       const orbDist = 980;
       sunGroup.position.set(
-        camFocusX + directionVector.x * orbDist,
-        camFocusY + directionVector.y * orbDist,
-        Math.max(12, directionVector.z * orbDist)
+        camFocusX + enuDirectionVector.x * orbDist,
+        camFocusY + enuDirectionVector.y * orbDist,
+        Math.max(14, enuDirectionVector.z * orbDist)
       );
       sunCoreMat.color.set(sunColorHex);
       sunHaloMat.color.set(sunColorHex);
@@ -915,7 +1566,7 @@ export function createCartoonBuildingsLayer(
     meterScale = origin.meterInMercatorCoordinateUnits();
     modelMatrix = new THREE.Matrix4()
       .makeTranslation(origin.x, origin.y, 0)
-      .scale(new THREE.Vector3(meterScale, meterScale, meterScale));
+      .scale(new THREE.Vector3(meterScale, -meterScale, meterScale));
     camFocusX = 0;
     camFocusY = 0;
     if (tileSyncTimer) clearTimeout(tileSyncTimer);
@@ -926,6 +1577,8 @@ export function createCartoonBuildingsLayer(
     canopyInstanced.count = 0;
     decodedBuildings.length = 0;
     seenBuildingKeys.clear();
+    decodedRoadSegments.length = 0;
+    seenRoadKeys.clear();
     loadedTileKeys.clear();
     loadingTileKeys.clear();
     lastViewSignature = "";
@@ -955,7 +1608,9 @@ export function createCartoonBuildingsLayer(
       });
       renderer.autoClear = false;
       renderer.shadowMap.enabled = true;
-      renderer.shadowMap.type = THREE.PCFShadowMap;
+      renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+      renderer.toneMapping = THREE.ACESFilmicToneMapping;
+      renderer.toneMappingExposure = 1.05;
       applySunTransform();
     },
 
@@ -966,6 +1621,7 @@ export function createCartoonBuildingsLayer(
         const [fx, fy] = lngLatToMeters(c.lng, c.lat);
         camFocusX = fx;
         camFocusY = fy;
+        updateCameraUniform(mapRef);
       }
       applySunTransform();
       const matrix = options.defaultProjectionData.mainMatrix;
@@ -983,8 +1639,7 @@ export function createCartoonBuildingsLayer(
       if (tileSyncTimer) clearTimeout(tileSyncTimer);
       tileSyncTimer = null;
       disposeMergedBuildings();
-      clearGeometryCache();
-      whiteMaterial.dispose();
+      buildingMaterial.dispose();
       edgeMaterial.dispose();
       trunkGeo.dispose();
       trunkMat.dispose();
@@ -998,6 +1653,8 @@ export function createCartoonBuildingsLayer(
       sunHaloTex?.dispose();
       decodedBuildings.length = 0;
       seenBuildingKeys.clear();
+      decodedRoadSegments.length = 0;
+      seenRoadKeys.clear();
       loadedTileKeys.clear();
       scene.clear();
       renderer = null;

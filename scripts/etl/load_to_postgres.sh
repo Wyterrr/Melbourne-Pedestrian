@@ -114,8 +114,8 @@ fi
 run_psql < "$ROOT_DIR/db/init/01_schema.sql" >/dev/null
 run_psql < "$ROOT_DIR/db/init/03_etl_metadata.sql" >/dev/null
 
-VIEWS_EXIST="$(run_psql -tAc "SELECT COUNT(*) FROM pg_matviews WHERE matviewname IN ('mv_sensor_yearly_stats','mv_sensor_dow_hour_stats','mv_sensor_summary');")"
-if [[ "${VIEWS_EXIST:-0}" -lt 3 ]]; then
+VIEWS_EXIST="$(run_psql -tAc "SELECT COUNT(*) FROM pg_matviews WHERE matviewname IN ('mv_sensor_daily','mv_sensor_yearly_stats','mv_sensor_monthly_stats','mv_sensor_dow_hour_stats','mv_sensor_summary');")"
+if [[ "${VIEWS_EXIST:-0}" -lt 5 ]]; then
   echo "[db] Création initiale des vues matérialisées analytiques..."
   run_psql < "$ROOT_DIR/db/init/02_analytics_views.sql" >/dev/null
 fi
@@ -348,7 +348,8 @@ SQL
 cleanup_staging
 
 # 4. Rafraîchissement non bloquant des vues matérialisées (CONCURRENTLY si déjà peuplées)
-for mv in mv_sensor_yearly_stats mv_sensor_dow_hour_stats mv_sensor_summary; do
+# mv_sensor_daily d'abord : les autres vues en dépendent
+for mv in mv_sensor_daily mv_sensor_yearly_stats mv_sensor_monthly_stats mv_sensor_dow_hour_stats mv_sensor_summary; do
   IS_POPULATED="$(run_psql -tAc "SELECT ispopulated FROM pg_matviews WHERE matviewname = '${mv}';")"
   if [[ "$IS_POPULATED" == "t" ]]; then
     run_psql -c "REFRESH MATERIALIZED VIEW CONCURRENTLY ${mv};" >/dev/null
