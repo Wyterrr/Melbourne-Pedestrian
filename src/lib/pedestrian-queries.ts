@@ -8,6 +8,7 @@ import {
 import { getDbPool } from "@/lib/db";
 import { classifySensorCategory } from "@/lib/sensor-category";
 import type {
+  HourlyProfilePoint,
   PedestrianMapResponse,
   PedestrianMetaResponse,
   PedestrianSeriesResponse,
@@ -378,7 +379,7 @@ export async function getPedestrianMapDataByDateFromDb(
   const clampedHour = Math.max(0, Math.min(23, Math.floor(hour)));
   const pool = getDbPool();
 
-  const [result, maxHourRes] = await Promise.all([
+  const [result, maxHourRes, profileRes] = await Promise.all([
     pool.query<QueryRow>(
       `WITH day_agg AS (
          SELECT
@@ -401,7 +402,8 @@ export async function getPedestrianMapDataByDateFromDb(
            ROUND(AVG(pedestriancount))::int AS baseline_count
          FROM pedestrian_counts
          WHERE city = $3
-           AND sensing_date >= ($1::date - INTERVAL '28 days')
+           AND (EXTRACT(ISODOW FROM sensing_date) <= 5) = (EXTRACT(ISODOW FROM $1::date) <= 5)
+           AND sensing_date >= ($1::date - INTERVAL '56 days')
            AND sensing_date < $1::date
            AND hourday = $2
          GROUP BY location_id
@@ -438,9 +440,25 @@ export async function getPedestrianMapDataByDateFromDb(
        WHERE city = $2 AND sensing_date = $1::date`,
       [date, city]
     ),
+    pool.query<{ hour: number; total: number }>(
+      `SELECT hourday::int AS hour, SUM(pedestriancount)::int AS total
+       FROM pedestrian_counts
+       WHERE city = $2 AND sensing_date = $1::date
+       GROUP BY hourday
+       ORDER BY hourday ASC`,
+      [date, city]
+    ),
   ]);
 
   const maxHour = maxHourRes.rows[0]?.max_hour ?? 23;
+  const profileByHour = new Map(
+    profileRes.rows.map((r) => [Number(r.hour), Number(r.total)])
+  );
+  const hourlyProfile: HourlyProfilePoint[] = [];
+  for (let h = 0; h <= maxHour; h += 1) {
+    hourlyProfile.push({ hour: h, total: profileByHour.get(h) ?? 0 });
+  }
+
   const sensors = mapRowsToSensors(result.rows, true);
   const totalCount = sensors.reduce((sum, s) => sum + s.count, 0);
   const maxSensorCount = sensors[0]?.count ?? 0;
@@ -456,6 +474,7 @@ export async function getPedestrianMapDataByDateFromDb(
     activeSensors: sensors.length,
     maxSensorCount,
     sensors,
+    hourlyProfile,
     updatedAt: new Date().toISOString(),
   };
 }
@@ -502,32 +521,79 @@ export async function getPedestrianMapDataByMonthFromDb(
   const pool = getDbPool();
 
   const result = await pool.query<QueryRow>(
-    `WITH month_agg AS (
-       SELECT
-         location_id,
-         ROUND(AVG(pedestriancount))::int AS count,
-         ROUND(AVG(COALESCE(direction_1, 0)))::int AS direction1_count,
-         ROUND(AVG(COALESCE(direction_2, 0)))::int AS direction2_count,
-         MAX(latitude) AS pc_lat,
-         MAX(longitude) AS pc_lon,
-         MAX(sensor_name) AS pc_name
-       FROM pedestrian_counts
-       WHERE city = $4
-         AND sensing_date >= $1::date
-         AND sensing_date < ($1::date + INTERVAL '1 month')
-         AND hourday = $2
+    `WITH valid_month_days AS (
+       SELECT d.location_id, d.sensing_date
+       FROM mv_sensor_daily d
+       JOIN sensors s ON s.location_id = d.location_id
+       WHERE s.city = $4
+         AND d.is_valid
+         AND d.sensing_date >= $1::date
+         AND d.sensing_date < ($1::date + INTERVAL '1 month')
+     ),
+     valid_day_counts AS (
+       SELECT location_id, COUNT(*)::int AS valid_days
+       FROM valid_month_days
        GROUP BY location_id
+     ),
+     month_sums AS (
+       SELECT
+         p.location_id,
+         SUM(p.pedestriancount)::bigint AS sum_count,
+         SUM(COALESCE(p.direction_1, 0))::bigint AS sum_dir1,
+         SUM(COALESCE(p.direction_2, 0))::bigint AS sum_dir2,
+         MAX(p.latitude) AS pc_lat,
+         MAX(p.longitude) AS pc_lon,
+         MAX(p.sensor_name) AS pc_name
+       FROM pedestrian_counts p
+       JOIN valid_month_days v
+         ON v.location_id = p.location_id AND v.sensing_date = p.sensing_date
+       WHERE p.city = $4
+         AND p.hourday = $2
+       GROUP BY p.location_id
+     ),
+     month_agg AS (
+       SELECT
+         c.location_id,
+         ROUND(COALESCE(ms.sum_count, 0)::numeric / c.valid_days)::int AS count,
+         ROUND(COALESCE(ms.sum_dir1, 0)::numeric / c.valid_days)::int AS direction1_count,
+         ROUND(COALESCE(ms.sum_dir2, 0)::numeric / c.valid_days)::int AS direction2_count,
+         ms.pc_lat,
+         ms.pc_lon,
+         ms.pc_name
+       FROM valid_day_counts c
+       LEFT JOIN month_sums ms ON ms.location_id = c.location_id
+     ),
+     valid_year_days AS (
+       SELECT d.location_id, d.sensing_date
+       FROM mv_sensor_daily d
+       JOIN sensors s ON s.location_id = d.location_id
+       WHERE s.city = $4
+         AND d.is_valid
+         AND d.sensing_date >= $3::date
+         AND d.sensing_date < ($3::date + INTERVAL '1 year')
+     ),
+     valid_year_counts AS (
+       SELECT location_id, COUNT(*)::int AS valid_days
+       FROM valid_year_days
+       GROUP BY location_id
+     ),
+     year_sums AS (
+       SELECT
+         p.location_id,
+         SUM(p.pedestriancount)::bigint AS sum_count
+       FROM pedestrian_counts p
+       JOIN valid_year_days v
+         ON v.location_id = p.location_id AND v.sensing_date = p.sensing_date
+       WHERE p.city = $4
+         AND p.hourday = $2
+       GROUP BY p.location_id
      ),
      baseline_agg AS (
        SELECT
-         location_id,
-         ROUND(AVG(pedestriancount))::int AS baseline_count
-       FROM pedestrian_counts
-       WHERE city = $4
-         AND sensing_date >= $3::date
-         AND sensing_date < ($3::date + INTERVAL '1 year')
-         AND hourday = $2
-       GROUP BY location_id
+         yc.location_id,
+         ROUND(COALESCE(ys.sum_count, 0)::numeric / yc.valid_days)::int AS baseline_count
+       FROM valid_year_counts yc
+       LEFT JOIN year_sums ys ON ys.location_id = yc.location_id
      )
      SELECT
        m.location_id,

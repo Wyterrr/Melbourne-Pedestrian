@@ -28,13 +28,13 @@ const VIZ_OPTIONS: {
   {
     id: "heatmap",
     label: "Heatmap rues",
-    description: "Nuances de gris sur les axes",
+    description: "Flux thermique sur les axes",
     Icon: Flame,
   },
   {
     id: "people",
-    label: "Par personnes",
-    description: "Stickmen animés (1:1 par défaut)",
+    label: "Piétons 3D",
+    description: "Piétons 3D sur trottoirs",
     Icon: Footprints,
   },
 ];
@@ -151,7 +151,7 @@ export default function OptionsPanel({
         <div className="mt-3 border-t border-zinc-200 pt-2.5">
           <div className="flex items-baseline justify-between">
             <span className="text-[10px] font-semibold tracking-wider text-zinc-500 uppercase">
-              Densité stickmen
+              Densité piétons
             </span>
             <span className="font-mono text-[11px] font-bold text-zinc-900">
               {peopleDensityPercent === 100
@@ -167,7 +167,7 @@ export default function OptionsPanel({
             step={5}
             value={peopleDensityPercent}
             onChange={(e) => onPeopleDensityChange(Number(e.target.value))}
-            aria-label="Densité des stickmen pour la performance"
+            aria-label="Densité des piétons pour la performance"
             className="mono-slider mt-2 w-full"
           />
 

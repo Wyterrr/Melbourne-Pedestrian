@@ -1,5 +1,6 @@
 import type * as maplibregl from "maplibre-gl";
 import type { StyleSpecification } from "maplibre-gl";
+import type { SolarPosition } from "@/lib/solar";
 
 export const MELBOURNE_CBD_VIEW = {
   center: [144.9655, -37.8165] as [number, number],
@@ -16,64 +17,143 @@ type ThemePaintProp =
   | "text-color"
   | "text-halo-color";
 
-const DAY_THEME_PAINTS: Array<[string, ThemePaintProp, string]> = [
-  ["background", "background-color", "#f3f1eb"],
-  ["park", "fill-color", "#c9e8bd"],
-  ["park", "fill-outline-color", "#94c982"],
-  ["landcover-green", "fill-color", "#cdeac2"],
-  ["landuse-green", "fill-color", "#d3ecc9"],
-  ["landuse-green", "fill-outline-color", "#a7d497"],
-  ["landuse-civic", "fill-color", "#eeeae0"],
-  ["water", "fill-color", "#add8f3"],
-  ["water", "fill-outline-color", "#7ebce3"],
-  ["waterway", "line-color", "#94cbe9"],
-  ["road-casing-minor", "line-color", "#dfddd3"],
-  ["road-casing-major", "line-color", "#d2cfc3"],
-  ["road-fill-minor", "line-color", "#fcfcfa"],
-  ["road-fill-major", "line-color", "#ffffff"],
-  ["rail-tracks", "line-color", "#b8b5aa"],
-  ["building-footprints", "fill-color", "#ffffff"],
-  ["building-footprints", "fill-outline-color", "#94a3b8"],
-  ["water-name-label", "text-color", "#3878a0"],
-  ["water-name-label", "text-halo-color", "#e4f3fc"],
-  ["road-label", "text-color", "#475569"],
-  ["road-label", "text-halo-color", "#ffffff"],
-  ["place-label", "text-color", "#334155"],
-  ["place-label", "text-halo-color", "#ffffff"],
-];
+type ThemePalette = Record<string, string>;
 
-const NIGHT_THEME_PAINTS: Array<[string, ThemePaintProp, string]> = [
-  ["background", "background-color", "#0f172a"],
-  ["park", "fill-color", "#132a24"],
-  ["park", "fill-outline-color", "#1d4237"],
-  ["landcover-green", "fill-color", "#152e27"],
-  ["landuse-green", "fill-color", "#163029"],
-  ["landuse-green", "fill-outline-color", "#204439"],
-  ["landuse-civic", "fill-color", "#172033"],
-  ["water", "fill-color", "#0b2239"],
-  ["water", "fill-outline-color", "#133658"],
-  ["waterway", "line-color", "#133658"],
-  ["road-casing-minor", "line-color", "#1e293b"],
-  ["road-casing-major", "line-color", "#273549"],
-  ["road-fill-minor", "line-color", "#293548"],
-  ["road-fill-major", "line-color", "#334155"],
-  ["rail-tracks", "line-color", "#475569"],
-  ["building-footprints", "fill-color", "#1e293b"],
-  ["building-footprints", "fill-outline-color", "#475569"],
-  ["water-name-label", "text-color", "#7dd3fc"],
-  ["water-name-label", "text-halo-color", "#0b2239"],
-  ["road-label", "text-color", "#cbd5e1"],
-  ["road-label", "text-halo-color", "#0f172a"],
-  ["place-label", "text-color", "#e2e8f0"],
-  ["place-label", "text-halo-color", "#0f172a"],
-];
+const DAY_THEME: ThemePalette = {
+  "background|background-color": "#eceae3",
+  "park|fill-color": "#c6e0b8",
+  "park|fill-outline-color": "#94be82",
+  "landcover-green|fill-color": "#cbe3be",
+  "landuse-green|fill-color": "#d1e6c5",
+  "landuse-green|fill-outline-color": "#a2c992",
+  "landuse-civic|fill-color": "#e5e1d7",
+  "water|fill-color": "#8dc2e4",
+  "water|fill-outline-color": "#6aa9d2",
+  "waterway|line-color": "#7cb8de",
+  "road-casing-minor|line-color": "#dcd8ce",
+  "road-casing-major|line-color": "#e4e0d5",
+  "road-fill-minor|line-color": "#b4b9c2",
+  "road-fill-major|line-color": "#8b94a1",
+  "pedestrian-paving|line-color": "#e7e1d5",
+  "bridge-casing|line-color": "#cbd5e1",
+  "bridge-fill|line-color": "#9ca3af",
+  "rail-tracks|line-color": "#949aa4",
+  "tram-tracks|line-color": "#a8aeb8",
+  "night-street-glow|line-color": "#f59e0b",
+  "building-footprints|fill-color": "#f4f2ec",
+  "building-footprints|fill-outline-color": "#94a3b8",
+  "water-name-label|text-color": "#2b678f",
+  "water-name-label|text-halo-color": "#d7edf9",
+  "road-label|text-color": "#334155",
+  "road-label|text-halo-color": "#f8fafc",
+  "place-label|text-color": "#1e293b",
+  "place-label|text-halo-color": "#f8fafc",
+};
 
-export function applyMapTheme(map: maplibregl.Map, isNight: boolean): void {
-  const paints = isNight ? NIGHT_THEME_PAINTS : DAY_THEME_PAINTS;
-  for (const [layerId, prop, value] of paints) {
-    if (map.getLayer(layerId)) {
-      map.setPaintProperty(layerId, prop, value);
-    }
+const GOLDEN_THEME: ThemePalette = {
+  "background|background-color": "#e9dfd3",
+  "park|fill-color": "#b9cfa2",
+  "park|fill-outline-color": "#8ca873",
+  "landcover-green|fill-color": "#bfd4a8",
+  "landuse-green|fill-color": "#c6d8b0",
+  "landuse-green|fill-outline-color": "#9bb384",
+  "landuse-civic|fill-color": "#e2d5c6",
+  "water|fill-color": "#7fa8ca",
+  "water|fill-outline-color": "#618db3",
+  "waterway|line-color": "#739dc0",
+  "road-casing-minor|line-color": "#d4c8b8",
+  "road-casing-major|line-color": "#dfd3c3",
+  "road-fill-minor|line-color": "#9fa0a8",
+  "road-fill-major|line-color": "#7a7d87",
+  "pedestrian-paving|line-color": "#e5d5c1",
+  "bridge-casing|line-color": "#cbbca9",
+  "bridge-fill|line-color": "#8a8c94",
+  "rail-tracks|line-color": "#8a8682",
+  "tram-tracks|line-color": "#9f9890",
+  "night-street-glow|line-color": "#fb923c",
+  "building-footprints|fill-color": "#ece0d2",
+  "building-footprints|fill-outline-color": "#8e8a88",
+  "water-name-label|text-color": "#28587b",
+  "water-name-label|text-halo-color": "#dce8f4",
+  "road-label|text-color": "#332e2c",
+  "road-label|text-halo-color": "#f5ebe0",
+  "place-label|text-color": "#241f1c",
+  "place-label|text-halo-color": "#f5ebe0",
+};
+
+const NIGHT_THEME: ThemePalette = {
+  "background|background-color": "#0b1120",
+  "park|fill-color": "#0f241f",
+  "park|fill-outline-color": "#193b32",
+  "landcover-green|fill-color": "#112822",
+  "landuse-green|fill-color": "#122b24",
+  "landuse-green|fill-outline-color": "#1b3f35",
+  "landuse-civic|fill-color": "#121a2b",
+  "water|fill-color": "#08192c",
+  "water|fill-outline-color": "#102a46",
+  "waterway|line-color": "#0f2843",
+  "road-casing-minor|line-color": "#172033",
+  "road-casing-major|line-color": "#1e293d",
+  "road-fill-minor|line-color": "#253147",
+  "road-fill-major|line-color": "#303e56",
+  "pedestrian-paving|line-color": "#243146",
+  "bridge-casing|line-color": "#2b3952",
+  "bridge-fill|line-color": "#394863",
+  "rail-tracks|line-color": "#3b4961",
+  "tram-tracks|line-color": "#4b5b75",
+  "night-street-glow|line-color": "#f59e0b",
+  "building-footprints|fill-color": "#192336",
+  "building-footprints|fill-outline-color": "#475569",
+  "water-name-label|text-color": "#7dd3fc",
+  "water-name-label|text-halo-color": "#08192c",
+  "road-label|text-color": "#cbd5e1",
+  "road-label|text-halo-color": "#0b1120",
+  "place-label|text-color": "#e2e8f0",
+  "place-label|text-halo-color": "#0b1120",
+};
+
+function lerpHexColor(hexA: string, hexB: string, t: number): string {
+  const k = Math.max(0, Math.min(1, t));
+  if (k <= 0.001) return hexA;
+  if (k >= 0.999) return hexB;
+  const a = parseInt(hexA.slice(1), 16);
+  const b = parseInt(hexB.slice(1), 16);
+  const r = Math.round(((a >> 16) & 255) * (1 - k) + ((b >> 16) & 255) * k);
+  const g = Math.round(((a >> 8) & 255) * (1 - k) + ((b >> 8) & 255) * k);
+  const bl = Math.round((a & 255) * (1 - k) + (b & 255) * k);
+  return `#${((1 << 24) + (r << 16) + (g << 8) + bl).toString(16).slice(1)}`;
+}
+
+export function applyMapTheme(
+  map: maplibregl.Map,
+  solarOrIsNight: SolarPosition | boolean
+): void {
+  const goldenFactor =
+    typeof solarOrIsNight === "boolean" ? 0 : solarOrIsNight.goldenFactor;
+  const nightFactor =
+    typeof solarOrIsNight === "boolean"
+      ? solarOrIsNight
+        ? 1
+        : 0
+      : solarOrIsNight.nightFactor;
+
+  for (const key of Object.keys(DAY_THEME)) {
+    const [layerId, prop] = key.split("|") as [string, ThemePaintProp];
+    if (!map.getLayer(layerId)) continue;
+    const dayCol = DAY_THEME[key];
+    const goldCol = GOLDEN_THEME[key] ?? dayCol;
+    const nightCol = NIGHT_THEME[key] ?? dayCol;
+    const warmCol = lerpHexColor(dayCol, goldCol, goldenFactor);
+    const finalCol = lerpHexColor(warmCol, nightCol, nightFactor);
+    map.setPaintProperty(layerId, prop, finalCol);
+  }
+
+  if (map.getLayer("night-street-glow")) {
+    map.setPaintProperty(
+      "night-street-glow",
+      "line-opacity",
+      Math.max(0, Math.min(0.42, nightFactor * 0.38))
+    );
   }
 }
 
@@ -92,7 +172,7 @@ export const MONOCHROME_3D_STYLE: StyleSpecification = {
       id: "background",
       type: "background",
       paint: {
-        "background-color": "#f3f1eb",
+        "background-color": "#eceae3",
       },
     },
     {
@@ -101,8 +181,8 @@ export const MONOCHROME_3D_STYLE: StyleSpecification = {
       source: "openmaptiles",
       "source-layer": "park",
       paint: {
-        "fill-color": "#c9e8bd",
-        "fill-outline-color": "#94c982",
+        "fill-color": "#c6e0b8",
+        "fill-outline-color": "#94be82",
       },
     },
     {
@@ -116,7 +196,7 @@ export const MONOCHROME_3D_STYLE: StyleSpecification = {
         ["literal", ["grass", "wood", "forest"]],
       ],
       paint: {
-        "fill-color": "#cdeac2",
+        "fill-color": "#cbe3be",
       },
     },
     {
@@ -130,8 +210,8 @@ export const MONOCHROME_3D_STYLE: StyleSpecification = {
         ["literal", ["park", "cemetery", "stadium", "pitch", "grass", "wood", "forest"]],
       ],
       paint: {
-        "fill-color": "#d3ecc9",
-        "fill-outline-color": "#a7d497",
+        "fill-color": "#d1e6c5",
+        "fill-outline-color": "#a2c992",
       },
     },
     {
@@ -145,7 +225,7 @@ export const MONOCHROME_3D_STYLE: StyleSpecification = {
         ["literal", ["hospital", "school", "university", "college", "commercial"]],
       ],
       paint: {
-        "fill-color": "#eeeae0",
+        "fill-color": "#e5e1d7",
       },
     },
     {
@@ -154,8 +234,8 @@ export const MONOCHROME_3D_STYLE: StyleSpecification = {
       source: "openmaptiles",
       "source-layer": "water",
       paint: {
-        "fill-color": "#add8f3",
-        "fill-outline-color": "#7ebce3",
+        "fill-color": "#8dc2e4",
+        "fill-outline-color": "#6aa9d2",
       },
     },
     {
@@ -164,7 +244,7 @@ export const MONOCHROME_3D_STYLE: StyleSpecification = {
       source: "openmaptiles",
       "source-layer": "waterway",
       paint: {
-        "line-color": "#94cbe9",
+        "line-color": "#7cb8de",
         "line-width": 1.8,
       },
     },
@@ -174,26 +254,26 @@ export const MONOCHROME_3D_STYLE: StyleSpecification = {
       source: "openmaptiles",
       "source-layer": "transportation",
       filter: [
-        "in",
-        ["get", "class"],
-        ["literal", ["minor", "service", "path", "pedestrian", "track"]],
+        "all",
+        ["in", ["get", "class"], ["literal", ["minor", "service", "track"]]],
+        ["!=", ["coalesce", ["get", "brunnel"], ""], "bridge"],
       ],
       layout: {
         "line-cap": "round",
         "line-join": "round",
       },
       paint: {
-        "line-color": "#dfddd3",
+        "line-color": "#dcd8ce",
         "line-width": [
           "interpolate",
           ["linear"],
           ["zoom"],
           13,
-          1.8,
+          2.0,
           16,
-          7.6,
+          8.6,
           18,
-          14.5,
+          16.5,
         ],
       },
     },
@@ -203,26 +283,60 @@ export const MONOCHROME_3D_STYLE: StyleSpecification = {
       source: "openmaptiles",
       "source-layer": "transportation",
       filter: [
-        "in",
-        ["get", "class"],
-        ["literal", ["primary", "secondary", "tertiary", "trunk", "motorway"]],
+        "all",
+        [
+          "in",
+          ["get", "class"],
+          ["literal", ["primary", "secondary", "tertiary", "trunk", "motorway"]],
+        ],
+        ["!=", ["coalesce", ["get", "brunnel"], ""], "bridge"],
       ],
       layout: {
         "line-cap": "round",
         "line-join": "round",
       },
       paint: {
-        "line-color": "#d2cfc3",
+        "line-color": "#e4e0d5",
         "line-width": [
           "interpolate",
           ["linear"],
           ["zoom"],
           13,
-          3.4,
+          3.8,
           16,
-          15,
+          17.5,
           18,
-          27,
+          31,
+        ],
+      },
+    },
+    {
+      id: "pedestrian-paving",
+      type: "line",
+      source: "openmaptiles",
+      "source-layer": "transportation",
+      filter: [
+        "all",
+        ["in", ["get", "class"], ["literal", ["pedestrian", "path"]]],
+        ["!=", ["coalesce", ["get", "subclass"], ""], "cycleway"],
+        ["!=", ["coalesce", ["get", "indoor"], 0], 1],
+      ],
+      layout: {
+        "line-cap": "round",
+        "line-join": "round",
+      },
+      paint: {
+        "line-color": "#e7e1d5",
+        "line-width": [
+          "interpolate",
+          ["linear"],
+          ["zoom"],
+          13,
+          1.2,
+          16,
+          6.4,
+          18,
+          13.5,
         ],
       },
     },
@@ -232,26 +346,26 @@ export const MONOCHROME_3D_STYLE: StyleSpecification = {
       source: "openmaptiles",
       "source-layer": "transportation",
       filter: [
-        "in",
-        ["get", "class"],
-        ["literal", ["minor", "service", "path", "pedestrian", "track"]],
+        "all",
+        ["in", ["get", "class"], ["literal", ["minor", "service", "track"]]],
+        ["!=", ["coalesce", ["get", "brunnel"], ""], "bridge"],
       ],
       layout: {
         "line-cap": "round",
         "line-join": "round",
       },
       paint: {
-        "line-color": "#fcfcfa",
+        "line-color": "#b4b9c2",
         "line-width": [
           "interpolate",
           ["linear"],
           ["zoom"],
           13,
-          0.9,
+          1.0,
           16,
-          5.8,
+          5.6,
           18,
-          12.5,
+          11.8,
         ],
       },
     },
@@ -261,26 +375,30 @@ export const MONOCHROME_3D_STYLE: StyleSpecification = {
       source: "openmaptiles",
       "source-layer": "transportation",
       filter: [
-        "in",
-        ["get", "class"],
-        ["literal", ["primary", "secondary", "tertiary", "trunk", "motorway"]],
+        "all",
+        [
+          "in",
+          ["get", "class"],
+          ["literal", ["primary", "secondary", "tertiary", "trunk", "motorway"]],
+        ],
+        ["!=", ["coalesce", ["get", "brunnel"], ""], "bridge"],
       ],
       layout: {
         "line-cap": "round",
         "line-join": "round",
       },
       paint: {
-        "line-color": "#ffffff",
+        "line-color": "#8b94a1",
         "line-width": [
           "interpolate",
           ["linear"],
           ["zoom"],
           13,
-          2,
+          2.0,
           16,
-          12.5,
+          11.8,
           18,
-          23.5,
+          22,
         ],
       },
     },
@@ -291,9 +409,118 @@ export const MONOCHROME_3D_STYLE: StyleSpecification = {
       "source-layer": "transportation",
       filter: ["==", ["get", "class"], "rail"],
       paint: {
-        "line-color": "#b8b5aa",
-        "line-width": ["interpolate", ["linear"], ["zoom"], 13, 0.8, 16, 1.6],
+        "line-color": "#949aa4",
+        "line-width": ["interpolate", ["linear"], ["zoom"], 13, 0.9, 16, 1.8],
         "line-dasharray": [3, 2],
+      },
+    },
+    {
+      id: "tram-tracks",
+      type: "line",
+      source: "openmaptiles",
+      "source-layer": "transportation",
+      filter: [
+        "any",
+        ["==", ["get", "class"], "transit"],
+        ["==", ["get", "subclass"], "tram"],
+      ],
+      paint: {
+        "line-color": "#a8aeb8",
+        "line-width": ["interpolate", ["linear"], ["zoom"], 13, 0.6, 16, 1.2],
+        "line-dasharray": [2, 2],
+      },
+    },
+    {
+      id: "bridge-casing",
+      type: "line",
+      source: "openmaptiles",
+      "source-layer": "transportation",
+      filter: [
+        "all",
+        ["==", ["coalesce", ["get", "brunnel"], ""], "bridge"],
+        ["!=", ["get", "class"], "rail"],
+      ],
+      layout: {
+        "line-cap": "butt",
+        "line-join": "round",
+      },
+      paint: {
+        "line-color": "#cbd5e1",
+        "line-width": [
+          "interpolate",
+          ["linear"],
+          ["zoom"],
+          13,
+          3.4,
+          16,
+          15,
+          18,
+          26,
+        ],
+      },
+    },
+    {
+      id: "bridge-fill",
+      type: "line",
+      source: "openmaptiles",
+      "source-layer": "transportation",
+      filter: [
+        "all",
+        ["==", ["coalesce", ["get", "brunnel"], ""], "bridge"],
+        ["!=", ["get", "class"], "rail"],
+      ],
+      layout: {
+        "line-cap": "butt",
+        "line-join": "round",
+      },
+      paint: {
+        "line-color": "#9ca3af",
+        "line-width": [
+          "interpolate",
+          ["linear"],
+          ["zoom"],
+          13,
+          2.0,
+          16,
+          10.8,
+          18,
+          20,
+        ],
+      },
+    },
+    {
+      id: "night-street-glow",
+      type: "line",
+      source: "openmaptiles",
+      "source-layer": "transportation",
+      filter: [
+        "all",
+        [
+          "in",
+          ["get", "class"],
+          ["literal", ["primary", "secondary", "tertiary", "trunk", "pedestrian", "path"]],
+        ],
+        ["!=", ["coalesce", ["get", "indoor"], 0], 1],
+      ],
+      layout: {
+        "line-cap": "round",
+        "line-join": "round",
+      },
+      paint: {
+        "line-color": "#f59e0b",
+        "line-width": [
+          "interpolate",
+          ["linear"],
+          ["zoom"],
+          13,
+          4,
+          16,
+          14,
+          18,
+          24,
+        ],
+        "line-blur": 6,
+        "line-opacity": 0,
       },
     },
     {
@@ -305,7 +532,7 @@ export const MONOCHROME_3D_STYLE: StyleSpecification = {
         visibility: "none",
       },
       paint: {
-        "fill-color": "#ffffff",
+        "fill-color": "#f4f2ec",
         "fill-outline-color": "#94a3b8",
       },
     },
@@ -335,8 +562,8 @@ export const MONOCHROME_3D_STYLE: StyleSpecification = {
         "text-letter-spacing": 0.18,
       },
       paint: {
-        "text-color": "#3878a0",
-        "text-halo-color": "#e4f3fc",
+        "text-color": "#2b678f",
+        "text-halo-color": "#d7edf9",
         "text-halo-width": 1.6,
       },
     },
@@ -366,8 +593,8 @@ export const MONOCHROME_3D_STYLE: StyleSpecification = {
         "text-max-angle": 30,
       },
       paint: {
-        "text-color": "#475569",
-        "text-halo-color": "#ffffff",
+        "text-color": "#334155",
+        "text-halo-color": "#f8fafc",
         "text-halo-width": 2,
       },
     },
@@ -387,8 +614,8 @@ export const MONOCHROME_3D_STYLE: StyleSpecification = {
         "text-letter-spacing": 0.12,
       },
       paint: {
-        "text-color": "#334155",
-        "text-halo-color": "#ffffff",
+        "text-color": "#1e293b",
+        "text-halo-color": "#f8fafc",
         "text-halo-width": 2,
       },
     },

@@ -5,9 +5,7 @@ import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import * as maplibregl from "maplibre-gl";
 import {
   ArrowLeft,
-  ArrowLeftRight,
   Building2,
-  Calendar,
   Compass,
   Eye,
   EyeOff,
@@ -21,20 +19,25 @@ import {
   TrendingDown,
   TrendingUp,
 } from "lucide-react";
+import {
+  DirectionalFlowChart,
+  DiurnalProfileChart,
+  NetworkTrendChart,
+  SeasonalityChart,
+  SensorYearlyChart,
+  WeeklyHeatmapChart,
+} from "@/components/AnalyticsCharts";
 import CitySwitcher from "@/components/CitySwitcher";
 import { createCartoonBuildingsLayer } from "@/lib/cartoon-buildings-layer";
 import { getCityConfig, resolveCityId, DEFAULT_CITY_ID, type CityId } from "@/lib/cities";
-import { MONOCHROME_3D_STYLE } from "@/lib/map-style";
+import { applyMapTheme, MONOCHROME_3D_STYLE } from "@/lib/map-style";
 import { getSensorCategoryMeta } from "@/lib/sensor-category";
 import { computeSolarPosition } from "@/lib/solar";
 import type {
   AnalyticsMapResponse,
   AnalyticsMode,
   AnalyticsSensorPoint,
-  HeatmapCell,
-  NetworkYearPoint,
   SensorDetailAnalyticsResponse,
-  SensorYearlyPoint,
 } from "@/types/analytics";
 
 const MODE_OPTIONS: {
@@ -74,8 +77,6 @@ const MODE_OPTIONS: {
   },
 ];
 
-const DAY_LABELS = ["Lun", "Mar", "Mer", "Jeu", "Ven", "Sam", "Dim"];
-
 function formatNumber(n: number): string {
   return Math.round(n).toLocaleString("fr-FR");
 }
@@ -108,17 +109,17 @@ function getBadgeColor(
   if (!hasData || value === null) return "#94a3b8";
 
   if (mode === "timeline") {
-    if (value >= 20) return "#dc2626";
+    if (value >= 20) return "#b91c1c";
     if (value >= 0) return "#ea580c";
     if (value > -20) return "#0284c7";
     return "#1d4ed8";
   }
 
   if (mode === "recovery") {
-    if (value >= 15) return "#047857";
-    if (value >= 0) return "#10b981";
-    if (value > -15) return "#f97316";
-    return "#dc2626";
+    if (value >= 15) return "#0f766e";
+    if (value >= 0) return "#0d9488";
+    if (value > -15) return "#ea580c";
+    return "#c2410c";
   }
 
   if (mode === "profile") {
@@ -158,14 +159,14 @@ function getHeatmapColorExpression(
       ["linear"],
       ["heatmap-density"],
       0,
-      "rgba(56, 189, 248, 0)",
+      "rgba(254, 243, 199, 0)",
       0.16,
-      "rgba(56, 189, 248, 0.55)",
+      "rgba(252, 211, 77, 0.58)",
       0.38,
-      "rgba(250, 204, 21, 0.78)",
-      0.62,
-      "rgba(249, 115, 22, 0.88)",
-      0.84,
+      "rgba(251, 146, 60, 0.78)",
+      0.64,
+      "rgba(234, 88, 12, 0.88)",
+      0.85,
       "rgba(220, 38, 38, 0.94)",
       1,
       "rgba(127, 29, 29, 0.98)",
@@ -179,15 +180,15 @@ function getHeatmapColorExpression(
         ["linear"],
         ["heatmap-density"],
         0,
-        "rgba(16, 185, 129, 0)",
+        "rgba(13, 148, 136, 0)",
         0.25,
-        "rgba(110, 231, 183, 0.58)",
+        "rgba(94, 234, 212, 0.58)",
         0.55,
-        "rgba(16, 185, 129, 0.82)",
+        "rgba(13, 148, 136, 0.82)",
         0.85,
-        "rgba(4, 120, 87, 0.94)",
+        "rgba(15, 118, 110, 0.94)",
         1,
-        "rgba(6, 78, 59, 0.98)",
+        "rgba(17, 94, 89, 0.98)",
       ];
     }
     return [
@@ -195,15 +196,15 @@ function getHeatmapColorExpression(
       ["linear"],
       ["heatmap-density"],
       0,
-      "rgba(239, 68, 68, 0)",
+      "rgba(234, 88, 12, 0)",
       0.25,
-      "rgba(253, 186, 116, 0.58)",
+      "rgba(254, 215, 170, 0.6)",
       0.55,
-      "rgba(249, 115, 22, 0.82)",
+      "rgba(249, 115, 22, 0.84)",
       0.85,
-      "rgba(220, 38, 38, 0.94)",
+      "rgba(194, 65, 12, 0.94)",
       1,
-      "rgba(153, 27, 27, 0.98)",
+      "rgba(124, 45, 18, 0.98)",
     ];
   }
 
@@ -374,6 +375,12 @@ function buildHeatmapSources(
         hasData: s.hasData ? 1 : 0,
         selected: s.location_id === selectedId ? 1 : 0,
         pinColor: getBadgeColor(mode, s.metricValue, s.hasData),
+        bearingDeg: s.bearingDeg ?? 0,
+        hasArrow: mode === "direction" && s.hasData && s.bearingDeg !== null ? 1 : 0,
+        arrowScale: Math.min(
+          1.15,
+          Math.max(0.65, 0.65 + (Math.abs(s.metricValue ?? 0) / 50) * 0.5)
+        ),
       },
     });
 
@@ -445,15 +452,6 @@ function buildHeatmapSources(
   };
 }
 
-function heatCellColor(ratio: number): string {
-  if (ratio <= 0.02) return "#f4f4f5";
-  if (ratio < 0.2) return "#e4e4e7";
-  if (ratio < 0.4) return "#a1a1aa";
-  if (ratio < 0.65) return "#52525b";
-  if (ratio < 0.85) return "#27272a";
-  return "#09090b";
-}
-
 const emptySubscribe = () => () => {};
 
 export default function MelbourneAnalyticsMap() {
@@ -496,12 +494,6 @@ export default function MelbourneAnalyticsMap() {
   const [sensorDetail, setSensorDetail] =
     useState<SensorDetailAnalyticsResponse | null>(null);
   const [loadingDetail, setLoadingDetail] = useState<boolean>(false);
-
-  const [hoveredCell, setHoveredCell] = useState<HeatmapCell | null>(null);
-  const [hoveredNetworkYear, setHoveredNetworkYear] =
-    useState<NetworkYearPoint | null>(null);
-  const [hoveredSensorYear, setHoveredSensorYear] =
-    useState<SensorYearlyPoint | null>(null);
 
   // Fetch analytical map dataset whenever city, mode, year, or hour changes
   useEffect(() => {
@@ -556,8 +548,6 @@ export default function MelbourneAnalyticsMap() {
 
     (async () => {
       setLoadingDetail(true);
-      setHoveredCell(null);
-      setHoveredSensorYear(null);
       try {
         const res = await fetch(`/api/analytics/sensor/${selectedSensorId}`, {
           signal: controller.signal,
@@ -605,8 +595,6 @@ export default function MelbourneAnalyticsMap() {
   const handleClearSensor = useCallback(() => {
     setSelectedSensorId(null);
     setSensorDetail(null);
-    setHoveredCell(null);
-    setHoveredSensorYear(null);
   }, []);
 
   const handleSelectSensor = useCallback(
@@ -794,7 +782,51 @@ export default function MelbourneAnalyticsMap() {
         },
       });
 
-      map.on("mouseenter", "analytics-pins", (e) => {
+      // Directional flow arrows oriented by dominant compass bearing (shown in direction mode)
+      if (!map.hasImage("analytics-arrow") && typeof document !== "undefined") {
+        const canvas = document.createElement("canvas");
+        canvas.width = 48;
+        canvas.height = 48;
+        const ctx = canvas.getContext("2d");
+        if (ctx) {
+          ctx.fillStyle = "#ffffff";
+          ctx.beginPath();
+          ctx.moveTo(24, 5);
+          ctx.lineTo(39, 34);
+          ctx.lineTo(28, 30);
+          ctx.lineTo(28, 43);
+          ctx.lineTo(20, 43);
+          ctx.lineTo(20, 30);
+          ctx.lineTo(9, 34);
+          ctx.closePath();
+          ctx.fill();
+          const img = ctx.getImageData(0, 0, 48, 48);
+          map.addImage("analytics-arrow", img, { sdf: true });
+        }
+      }
+
+      map.addLayer({
+        id: "analytics-direction-arrows",
+        type: "symbol",
+        source: "analytics-sensor-pins",
+        filter: ["==", ["get", "hasArrow"], 1],
+        layout: {
+          "icon-image": "analytics-arrow",
+          "icon-size": ["get", "arrowScale"],
+          "icon-rotate": ["get", "bearingDeg"],
+          "icon-rotation-alignment": "map",
+          "icon-allow-overlap": true,
+          "icon-ignore-placement": true,
+          visibility: "none",
+        },
+        paint: {
+          "icon-color": ["get", "pinColor"],
+          "icon-halo-color": "#ffffff",
+          "icon-halo-width": 1.8,
+        },
+      });
+
+      const showHoverPopup = (e: maplibregl.MapLayerMouseEvent) => {
         map.getCanvas().style.cursor = "pointer";
         const feat = e.features?.[0];
         if (!feat || feat.geometry.type !== "Point") return;
@@ -812,14 +844,14 @@ export default function MelbourneAnalyticsMap() {
             </div>`
           )
           .addTo(map);
-      });
+      };
 
-      map.on("mouseleave", "analytics-pins", () => {
+      const hideHoverPopup = () => {
         map.getCanvas().style.cursor = "";
         hoverPopup.remove();
-      });
+      };
 
-      map.on("click", "analytics-pins", (e) => {
+      const handlePinClick = (e: maplibregl.MapLayerMouseEvent) => {
         const feat = e.features?.[0];
         if (!feat || feat.geometry.type !== "Point") return;
         const id = Number(feat.properties?.location_id);
@@ -827,7 +859,15 @@ export default function MelbourneAnalyticsMap() {
         if (Number.isFinite(id)) {
           handleSelectSensor(id, coords[0], coords[1]);
         }
-      });
+      };
+
+      map.on("mouseenter", "analytics-pins", showHoverPopup);
+      map.on("mouseleave", "analytics-pins", hideHoverPopup);
+      map.on("click", "analytics-pins", handlePinClick);
+
+      map.on("mouseenter", "analytics-direction-arrows", showHoverPopup);
+      map.on("mouseleave", "analytics-direction-arrows", hideHoverPopup);
+      map.on("click", "analytics-direction-arrows", handlePinClick);
 
       setMapReady(true);
     });
@@ -888,6 +928,14 @@ export default function MelbourneAnalyticsMap() {
       );
     }
 
+    if (map.getLayer("analytics-direction-arrows")) {
+      map.setLayoutProperty(
+        "analytics-direction-arrows",
+        "visibility",
+        mapData.mode === "direction" && showPins ? "visible" : "none"
+      );
+    }
+
     if (buildingsLayerRef.current) {
       buildingsLayerRef.current.setSensorPoints(
         mapData.sensors.map((s) => ({ lat: s.lat, lon: s.lon }))
@@ -916,12 +964,16 @@ export default function MelbourneAnalyticsMap() {
         });
       }
     }
-  }, [mapReady, mapData, selectedSensorId, selectedCity, cityCfg]);
+  }, [mapReady, mapData, selectedSensorId, selectedCity, cityCfg, showPins]);
 
-  // Synchroniser le soleil 3D et le ciel sur la carte analytique selon la ville et l'heure
+  // Synchroniser le soleil 3D, le thème jour/doré/nuit et le ciel sur la carte analytique
   const analyticsSun = useMemo(() => {
-    const sunDate = `${year}-06-15`;
-    const sunHour = mode === "direction" ? hour : 14;
+    const sunDate =
+      mode === "nightlife" || mode === "direction"
+        ? `${year}-06-15`
+        : `${year}-10-15`;
+    const sunHour =
+      mode === "nightlife" ? 21.5 : mode === "direction" ? hour : 14.5;
     return computeSolarPosition({
       date: sunDate,
       hour: sunHour,
@@ -934,6 +986,7 @@ export default function MelbourneAnalyticsMap() {
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapReady) return;
+    applyMapTheme(map, analyticsSun);
     buildingsLayerRef.current?.setSunState(analyticsSun);
     if (typeof map.setSky === "function") {
       map.setSky({
@@ -946,18 +999,24 @@ export default function MelbourneAnalyticsMap() {
     map.triggerRepaint();
   }, [mapReady, analyticsSun]);
 
-  // Toggle clickable pins visibility
+  // Toggle clickable pins & directional arrows visibility
   useEffect(() => {
     if (!mapReady || !mapRef.current) return;
     const map = mapRef.current;
-    if (map.getLayer("analytics-pins")) {
+    const vis = showPins ? "visible" : "none";
+    for (const lid of ["analytics-pins", "analytics-selected-ring"]) {
+      if (map.getLayer(lid)) {
+        map.setLayoutProperty(lid, "visibility", vis);
+      }
+    }
+    if (map.getLayer("analytics-direction-arrows")) {
       map.setLayoutProperty(
-        "analytics-pins",
+        "analytics-direction-arrows",
         "visibility",
-        showPins ? "visible" : "none"
+        showPins && mapData?.mode === "direction" ? "visible" : "none"
       );
     }
-  }, [mapReady, showPins]);
+  }, [mapReady, showPins, mapData?.mode]);
 
   // Re-center map when city changes (immediately to preset, refined on active sensor once mapData arrives)
   const prevCityRef = useRef<CityId>(selectedCity);
@@ -1041,21 +1100,6 @@ export default function MelbourneAnalyticsMap() {
 
   const activeModeMeta =
     MODE_OPTIONS.find((m) => m.id === mode) ?? MODE_OPTIONS[0];
-
-  const heatmapMax = useMemo(() => {
-    if (!sensorDetail) return 1;
-    return Math.max(1, ...sensorDetail.heatmap.map((c) => c.avgCount));
-  }, [sensorDetail]);
-
-  const networkMaxAvg = useMemo(() => {
-    if (!mapData) return 1;
-    return Math.max(1, ...mapData.networkHistory.map((n) => n.avgPerSensor));
-  }, [mapData]);
-
-  const sensorMaxYearAvg = useMemo(() => {
-    if (!sensorDetail || sensorDetail.yearlyHistory.length === 0) return 1;
-    return Math.max(1, ...sensorDetail.yearlyHistory.map((y) => y.avgHourly));
-  }, [sensorDetail]);
 
   return (
     <div className="relative h-screen w-screen overflow-hidden bg-[#f4f4f5] select-none">
@@ -1207,7 +1251,7 @@ export default function MelbourneAnalyticsMap() {
                 className="mt-1.5 h-2.5 w-full rounded-full border border-black/10"
                 style={{
                   background:
-                    "linear-gradient(90deg, #38bdf8 0%, #facc15 38%, #f97316 68%, #dc2626 88%, #7f1d1d 100%)",
+                    "linear-gradient(90deg, #fde68a 0%, #fbbf24 28%, #f97316 58%, #dc2626 84%, #7f1d1d 100%)",
                 }}
               />
               <div className="mt-1 flex justify-between text-[10px] font-medium text-zinc-600">
@@ -1219,7 +1263,9 @@ export default function MelbourneAnalyticsMap() {
           ) : mode === "recovery" ? (
             <div className="space-y-1.5">
               <div className="text-[10px] font-semibold tracking-wide text-zinc-500 uppercase">
-                Chaleur 2025–2026 vs 2019
+                {mapData?.comparisonWindowLabel
+                  ? `${mapData.comparisonWindowLabel} vs 2019`
+                  : "Chaleur récente vs 2019"}
               </div>
               <div className="grid grid-cols-2 gap-2 text-[10px] font-medium text-zinc-700">
                 <div>
@@ -1227,7 +1273,7 @@ export default function MelbourneAnalyticsMap() {
                     className="h-2 w-full rounded-full"
                     style={{
                       background:
-                        "linear-gradient(90deg, #6ee7b7 0%, #10b981 55%, #065f46 100%)",
+                        "linear-gradient(90deg, #5eead4 0%, #0d9488 55%, #115e59 100%)",
                     }}
                   />
                   <div className="mt-0.5">Hausse (&gt; 0% à +55%)</div>
@@ -1237,7 +1283,7 @@ export default function MelbourneAnalyticsMap() {
                     className="h-2 w-full rounded-full"
                     style={{
                       background:
-                        "linear-gradient(90deg, #fdba74 0%, #f97316 50%, #991b1b 100%)",
+                        "linear-gradient(90deg, #fed7aa 0%, #f97316 55%, #9a3412 100%)",
                     }}
                   />
                   <div className="mt-0.5">Retrait (0% à -55%)</div>
@@ -1430,7 +1476,7 @@ export default function MelbourneAnalyticsMap() {
 
       {/* Right Collapsible Analytical Panel */}
       {panelOpen && (
-        <section className="pointer-events-auto absolute top-4 right-4 bottom-4 z-10 flex w-[344px] max-w-[calc(100vw-2rem)] flex-col overflow-hidden rounded-xl border-2 border-zinc-900/85 bg-white/95 shadow-[0_8px_24px_rgba(0,0,0,0.08)] backdrop-blur-md">
+        <section className="pointer-events-auto absolute top-4 right-4 bottom-4 z-10 flex w-[380px] max-w-[calc(100vw-2rem)] flex-col overflow-hidden rounded-xl border-2 border-zinc-900/85 bg-white/95 shadow-[0_8px_24px_rgba(0,0,0,0.08)] backdrop-blur-md">
           {selectedSensorId !== null ? (
             <div className="flex h-full flex-col overflow-y-auto p-3.5">
               <div className="flex items-start justify-between gap-2 border-b border-zinc-200 pb-2.5">
@@ -1496,14 +1542,14 @@ export default function MelbourneAnalyticsMap() {
                       <div className="text-[10px] font-semibold text-zinc-500 uppercase">
                         Évolution vs 2019
                       </div>
-                      <div className="mt-0.5 font-mono text-base font-bold text-zinc-900">
+                      <div className="mt-0.5 font-sans text-lg font-bold tracking-tight text-zinc-900">
                         {sensorDetail.summary.recoveryPct !== null
                           ? `${sensorDetail.summary.recoveryPct > 0 ? "+" : ""}${Math.round(sensorDetail.summary.recoveryPct)}%`
                           : "Post-2019"}
                       </div>
-                      <div className="text-[10px] text-zinc-500">
+                      <div className="text-[10px] text-zinc-500 tabular-nums">
                         {sensorDetail.summary.avg2019 !== null
-                          ? `2019 : ${formatNumber(sensorDetail.summary.avg2019)} piétons/h`
+                          ? `${sensorDetail.summary.recoveryMatchedMonths ? `${sensorDetail.summary.recoveryMatchedMonths}m appariés · ` : ""}2019 : ${formatNumber(sensorDetail.summary.avg2019)}/h`
                           : "Pas de réf. 2019"}
                       </div>
                     </div>
@@ -1512,7 +1558,7 @@ export default function MelbourneAnalyticsMap() {
                       <div className="text-[10px] font-semibold text-zinc-500 uppercase">
                         Profil WE / Sem.
                       </div>
-                      <div className="mt-0.5 font-mono text-base font-bold text-zinc-900">
+                      <div className="mt-0.5 font-sans text-lg font-bold tracking-tight text-zinc-900">
                         {sensorDetail.summary.weekendDiffPct !== null
                           ? `${sensorDetail.summary.weekendDiffPct > 0 ? "+" : ""}${Math.round(sensorDetail.summary.weekendDiffPct)}%`
                           : "—"}
@@ -1532,11 +1578,14 @@ export default function MelbourneAnalyticsMap() {
                       <div className="text-[10px] font-semibold text-zinc-500 uppercase">
                         Moy. historique
                       </div>
-                      <div className="mt-0.5 font-mono text-sm font-bold text-zinc-900">
+                      <div className="mt-0.5 font-sans text-base font-bold tracking-tight text-zinc-900">
                         {formatNumber(sensorDetail.summary.avgAllTime)} piétons/h
                       </div>
-                      <div className="text-[10px] text-zinc-500">
-                        {formatNumber(sensorDetail.summary.totalAllTime)} passages
+                      <div className="text-[10px] text-zinc-500 tabular-nums">
+                        {formatNumber(sensorDetail.summary.validDays)} j valides
+                        {sensorDetail.summary.nightSharePct !== null
+                          ? ` · ${sensorDetail.summary.nightSharePct.toFixed(0)}% nuit`
+                          : ""}
                       </div>
                     </div>
 
@@ -1544,7 +1593,7 @@ export default function MelbourneAnalyticsMap() {
                       <div className="text-[10px] font-semibold text-zinc-500 uppercase">
                         Record journalier
                       </div>
-                      <div className="mt-0.5 font-mono text-sm font-bold text-zinc-900">
+                      <div className="mt-0.5 font-sans text-base font-bold tracking-tight text-zinc-900">
                         {sensorDetail.summary.recordDayTotal !== null
                           ? `${formatNumber(sensorDetail.summary.recordDayTotal)} pass.`
                           : "—"}
@@ -1555,165 +1604,37 @@ export default function MelbourneAnalyticsMap() {
                     </div>
                   </div>
 
+                  {/* Diurnal Profile 24h Weekday vs Weekend */}
+                  <DiurnalProfileChart
+                    heatmap={sensorDetail.heatmap}
+                    weekdayPeakHour={sensorDetail.summary.weekdayPeakHour}
+                    weekendPeakHour={sensorDetail.summary.weekendPeakHour}
+                  />
+
                   {/* 7x24 Heatmap */}
-                  <div>
-                    <div className="flex items-center justify-between gap-2">
-                      <h3 className="text-[11px] font-bold tracking-wide text-zinc-700 uppercase">
-                        Heatmap 7j × 24h
-                      </h3>
-                      <span className="truncate font-mono text-[10px] text-zinc-600">
-                        {hoveredCell
-                          ? `${DAY_LABELS[hoveredCell.isodow - 1]} ${formatHour(hoveredCell.hour)} : ${formatNumber(hoveredCell.avgCount)} piétons/h`
-                          : "Survolez une case"}
-                      </span>
-                    </div>
-                    <div className="mt-1.5 space-y-1 rounded-lg border border-zinc-200 bg-white p-2">
-                      {DAY_LABELS.map((dayName, dayIdx) => {
-                        const isodow = dayIdx + 1;
-                        const rowCells = sensorDetail.heatmap.filter(
-                          (c) => c.isodow === isodow
-                        );
-                        return (
-                          <div
-                            key={dayName}
-                            className="flex items-center gap-1.5"
-                          >
-                            <span className="w-6 font-mono text-[10px] font-semibold text-zinc-500">
-                              {dayName}
-                            </span>
-                            <div className="grid flex-1 grid-cols-24 gap-[1.5px]">
-                              {rowCells.map((cell) => (
-                                <div
-                                  key={`${cell.isodow}-${cell.hour}`}
-                                  onMouseEnter={() => setHoveredCell(cell)}
-                                  className="h-3.5 rounded-[2px] transition hover:ring-1 hover:ring-zinc-900"
-                                  style={{
-                                    backgroundColor: heatCellColor(
-                                      cell.avgCount / heatmapMax
-                                    ),
-                                  }}
-                                />
-                              ))}
-                            </div>
-                          </div>
-                        );
-                      })}
-                      <div className="flex items-center justify-between pl-7 pt-1 font-mono text-[9px] text-zinc-400">
-                        <span>00h</span>
-                        <span>06h</span>
-                        <span>12h</span>
-                        <span>18h</span>
-                        <span>23h</span>
-                      </div>
-                      <div className="flex items-center justify-end gap-1 pt-0.5 text-[9px] text-zinc-500">
-                        <span>Calme</span>
-                        <span className="h-2 w-2.5 rounded-xs bg-[#f4f4f5] border border-zinc-200" />
-                        <span className="h-2 w-2.5 rounded-xs bg-[#a1a1aa]" />
-                        <span className="h-2 w-2.5 rounded-xs bg-[#52525b]" />
-                        <span className="h-2 w-2.5 rounded-xs bg-[#09090b]" />
-                        <span>Pic ({formatNumber(heatmapMax)}/h)</span>
-                      </div>
-                    </div>
-                  </div>
+                  <WeeklyHeatmapChart heatmap={sensorDetail.heatmap} />
 
                   {/* Yearly History for this sensor */}
-                  <div>
-                    <div className="flex items-center justify-between gap-2">
-                      <h3 className="text-[11px] font-bold tracking-wide text-zinc-700 uppercase">
-                        Évolution annuelle
-                      </h3>
-                      <span className="font-mono text-[10px] text-zinc-600">
-                        {hoveredSensorYear
-                          ? `${hoveredSensorYear.year} : ${formatNumber(hoveredSensorYear.avgHourly)} piétons/h`
-                          : `Max ${formatNumber(sensorMaxYearAvg)}/h`}
-                      </span>
-                    </div>
-                    <div className="mt-1.5 rounded-lg border border-zinc-200 bg-white p-2.5">
-                      <div className="flex h-20 items-end gap-1">
-                        {sensorDetail.yearlyHistory.map((pt) => {
-                          const heightPct = Math.max(
-                            6,
-                            (pt.avgHourly / sensorMaxYearAvg) * 100
-                          );
-                          const isCovid = pt.year === 2020 || pt.year === 2021;
-                          return (
-                            <button
-                              key={pt.year}
-                              type="button"
-                              onMouseEnter={() => setHoveredSensorYear(pt)}
-                              onMouseLeave={() => setHoveredSensorYear(null)}
-                              onClick={() => {
-                                handleModeChange("timeline");
-                                setYear(pt.year);
-                              }}
-                              className="group flex h-full flex-1 cursor-pointer flex-col items-center justify-end"
-                            >
-                              <div
-                                className={`w-full rounded-t transition ${
-                                  isCovid
-                                    ? "bg-amber-400 group-hover:bg-amber-500"
-                                    : "bg-zinc-800 group-hover:bg-emerald-600"
-                                }`}
-                                style={{ height: `${heightPct}%` }}
-                              />
-                            </button>
-                          );
-                        })}
-                      </div>
-                      <div className="mt-1.5 flex justify-between font-mono text-[10px] text-zinc-500">
-                        <span>
-                          {sensorDetail.yearlyHistory[0]?.year ?? "—"}
-                        </span>
-                        <span>
-                          {sensorDetail.yearlyHistory[
-                            sensorDetail.yearlyHistory.length - 1
-                          ]?.year ?? "—"}
-                        </span>
-                      </div>
-                    </div>
-                  </div>
+                  <SensorYearlyChart
+                    yearlyHistory={sensorDetail.yearlyHistory}
+                    avg2019={sensorDetail.summary.avg2019}
+                    onSelectYear={(y) => {
+                      handleModeChange("timeline");
+                      setYear(y);
+                    }}
+                  />
 
-                  {/* Directional Split */}
-                  {sensorDetail.hourlyDirection.length > 0 && (
-                    <div>
-                      <h3 className="flex items-center gap-1.5 text-[11px] font-bold tracking-wide text-zinc-700 uppercase">
-                        <ArrowLeftRight className="h-3.5 w-3.5" />
-                        Flux ({sensorDetail.sensor.direction_1 ?? "Dir. 1"} vs{" "}
-                        {sensorDetail.sensor.direction_2 ?? "Dir. 2"})
-                      </h3>
-                      <div className="mt-1.5 rounded-lg border border-zinc-200 bg-white p-2.5">
-                        <div className="flex h-14 items-end gap-[2px]">
-                          {sensorDetail.hourlyDirection.map((d) => (
-                            <div
-                              key={d.hour}
-                              className="flex h-full flex-1 flex-col justify-end overflow-hidden rounded-xs"
-                              title={`${formatHour(d.hour)} — ${sensorDetail.sensor.direction_1 ?? "D1"} : ${Math.round(d.dir1Pct)}% (${Math.round(d.avgDir1)}/h) · ${sensorDetail.sensor.direction_2 ?? "D2"} : ${Math.round(100 - d.dir1Pct)}% (${Math.round(d.avgDir2)}/h)`}
-                            >
-                              <div
-                                className="w-full bg-teal-600"
-                                style={{ height: `${d.dir1Pct}%` }}
-                              />
-                              <div
-                                className="w-full bg-rose-500"
-                                style={{ height: `${100 - d.dir1Pct}%` }}
-                              />
-                            </div>
-                          ))}
-                        </div>
-                        <div className="mt-1.5 flex items-center justify-between text-[10px] font-medium text-zinc-600">
-                          <span className="inline-flex items-center gap-1">
-                            <span className="h-2 w-2 rounded-xs bg-teal-600" />
-                            {sensorDetail.sensor.direction_1 ?? "Direction 1"}
-                          </span>
-                          <span className="font-mono text-zinc-400">00h–23h</span>
-                          <span className="inline-flex items-center gap-1">
-                            <span className="h-2 w-2 rounded-xs bg-rose-500" />
-                            {sensorDetail.sensor.direction_2 ?? "Direction 2"}
-                          </span>
-                        </div>
-                      </div>
-                    </div>
-                  )}
+                  {/* Monthly Seasonality */}
+                  <SeasonalityChart
+                    seasonality={sensorDetail.monthlySeasonality}
+                  />
+
+                  {/* Directional Mirrored Flow */}
+                  <DirectionalFlowChart
+                    hourlyDirection={sensorDetail.hourlyDirection}
+                    direction1Label={sensorDetail.sensor.direction_1}
+                    direction2Label={sensorDetail.sensor.direction_2}
+                  />
                 </div>
               ) : (
                 <div className="py-10 text-center text-xs text-zinc-500">
@@ -1727,7 +1648,7 @@ export default function MelbourneAnalyticsMap() {
               <div className="border-b border-zinc-200 pb-3">
                 <div className="flex items-center justify-between gap-2">
                   <div className="text-[10px] font-bold tracking-wider text-zinc-500 uppercase">
-                    Vue globale du réseau (2009–2026)
+                    Vue globale du réseau
                   </div>
                   <button
                     type="button"
@@ -1742,77 +1663,34 @@ export default function MelbourneAnalyticsMap() {
                   <div className="text-[11px] font-medium text-zinc-600">
                     {mapData?.kpis.headlineLabel ?? "Chargement des indicateurs…"}
                   </div>
-                  <div className="mt-0.5 font-mono text-xl font-bold text-zinc-900">
+                  <div className="mt-0.5 font-sans text-2xl font-bold tracking-tight text-zinc-900">
                     {mapData?.kpis.headlineValue ?? "—"}
                   </div>
-                  <div className="mt-0.5 text-[11px] text-zinc-500">
+                  <div className="mt-0.5 text-[11px] text-zinc-500 tabular-nums">
                     {mapData?.kpis.subLabel ?? ""}
                   </div>
                 </div>
               </div>
 
-              {/* Normalized 2009–2026 Network History */}
+              {/* Normalized Network History Chart (Constant-Panel Index vs Raw) */}
               <div className="mt-3">
-                <div className="flex items-center justify-between gap-2">
-                  <h2 className="flex items-center gap-1.5 text-[11px] font-bold tracking-wide text-zinc-700 uppercase">
-                    <Calendar className="h-3.5 w-3.5" />
-                    Tendance 2009–2026
-                  </h2>
-                  <span className="font-mono text-[10px] text-zinc-600">
-                    {hoveredNetworkYear
-                      ? `${hoveredNetworkYear.year} : ${formatNumber(hoveredNetworkYear.avgPerSensor)}/h (${hoveredNetworkYear.activeSensors} capt.)`
-                      : "Moy. piétons/h/capteur"}
-                  </span>
-                </div>
-                <div className="mt-1.5 rounded-lg border border-zinc-200 bg-white p-2.5">
-                  <div className="flex h-20 items-end gap-1">
-                    {(mapData?.networkHistory ?? []).map((pt) => {
-                      const heightPct = Math.max(
-                        8,
-                        (pt.avgPerSensor / networkMaxAvg) * 100
-                      );
-                      const isSelectedYear =
-                        mode === "timeline" && pt.year === year;
-                      const isCovid = pt.year === 2020 || pt.year === 2021;
-                      return (
-                        <button
-                          key={pt.year}
-                          type="button"
-                          onMouseEnter={() => setHoveredNetworkYear(pt)}
-                          onMouseLeave={() => setHoveredNetworkYear(null)}
-                          onClick={() => {
-                            handleModeChange("timeline");
-                            setYear(pt.year);
-                          }}
-                          className="group flex h-full flex-1 cursor-pointer flex-col items-center justify-end"
-                        >
-                          <div
-                            className={`w-full rounded-t transition ${
-                              isSelectedYear
-                                ? "bg-orange-500"
-                                : isCovid
-                                  ? "bg-amber-400 group-hover:bg-amber-500"
-                                  : "bg-zinc-800 group-hover:bg-zinc-600"
-                            }`}
-                            style={{ height: `${heightPct}%` }}
-                          />
-                        </button>
-                      );
-                    })}
-                  </div>
-                  <div className="mt-1.5 flex justify-between font-mono text-[10px] text-zinc-500">
-                    <span>2009 (18 capt.)</span>
-                    <span>2020–21</span>
-                    <span>2026 (101 capt.)</span>
-                  </div>
-                </div>
+                <NetworkTrendChart
+                  history={mapData?.networkHistory ?? []}
+                  indexBaseYear={mapData?.indexBaseYear ?? null}
+                  selectedYear={year}
+                  isTimelineMode={mode === "timeline"}
+                  onSelectYear={(y) => {
+                    handleModeChange("timeline");
+                    setYear(y);
+                  }}
+                />
               </div>
 
               {/* Top 5 & Bottom 5 Rankings */}
               <div className="mt-3.5 space-y-3">
                 <div>
                   <h3 className="flex items-center gap-1.5 text-[11px] font-bold tracking-wide text-zinc-700 uppercase">
-                    <TrendingUp className="h-3.5 w-3.5 text-emerald-600" />
+                    <TrendingUp className="h-3.5 w-3.5 text-teal-600" />
                     {mode === "timeline"
                       ? `Top 5 — Points chauds (${year})`
                       : mode === "profile"
@@ -1839,13 +1717,13 @@ export default function MelbourneAnalyticsMap() {
                           <div className="truncate text-xs font-semibold text-zinc-900">
                             {s.sensor_description}
                           </div>
-                          <div className="font-mono text-[10px] text-zinc-500">
+                          <div className="font-mono text-[10px] text-zinc-500 tabular-nums">
                             {s.sensor_name} · {formatNumber(s.volumeAvg)}{" "}
                             piétons/h
                           </div>
                         </div>
                         <span
-                          className="shrink-0 rounded-md px-2 py-0.5 font-mono text-[11px] font-bold text-white"
+                          className="shrink-0 rounded-md px-2 py-0.5 font-mono text-[11px] font-bold text-white tabular-nums"
                           style={{
                             backgroundColor: getBadgeColor(
                               mode,
@@ -1868,7 +1746,7 @@ export default function MelbourneAnalyticsMap() {
                     {mode === "profile" ? (
                       <Building2 className="h-3.5 w-3.5 text-blue-600" />
                     ) : (
-                      <TrendingDown className="h-3.5 w-3.5 text-rose-600" />
+                      <TrendingDown className="h-3.5 w-3.5 text-orange-600" />
                     )}
                     {mode === "profile"
                       ? "Top 5 — Zones Bureaux / Semaine"
@@ -1896,13 +1774,13 @@ export default function MelbourneAnalyticsMap() {
                           <div className="truncate text-xs font-semibold text-zinc-900">
                             {s.sensor_description}
                           </div>
-                          <div className="font-mono text-[10px] text-zinc-500">
+                          <div className="font-mono text-[10px] text-zinc-500 tabular-nums">
                             {s.sensor_name} · {formatNumber(s.volumeAvg)}{" "}
                             piétons/h
                           </div>
                         </div>
                         <span
-                          className="shrink-0 rounded-md px-2 py-0.5 font-mono text-[11px] font-bold text-white"
+                          className="shrink-0 rounded-md px-2 py-0.5 font-mono text-[11px] font-bold text-white tabular-nums"
                           style={{
                             backgroundColor: getBadgeColor(
                               mode,
@@ -1918,6 +1796,13 @@ export default function MelbourneAnalyticsMap() {
                   </div>
                 </div>
               </div>
+
+              {/* Methodology Note */}
+              {mapData?.methodologyNote && (
+                <div className="mt-3.5 rounded-lg border border-zinc-200/80 bg-zinc-50 px-2.5 py-2 text-[10px] leading-snug text-zinc-500">
+                  {mapData.methodologyNote}
+                </div>
+              )}
             </div>
           )}
         </section>
