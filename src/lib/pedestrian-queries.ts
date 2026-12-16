@@ -6,6 +6,7 @@ import {
   type CityId,
 } from "@/lib/cities";
 import { getDbPool } from "@/lib/db";
+import { LruCache } from "@/lib/lru-cache";
 import { classifySensorCategory } from "@/lib/sensor-category";
 import type {
   HourlyProfilePoint,
@@ -34,10 +35,24 @@ const cachedMeta = new Map<
   { data: PedestrianMetaResponse; expiresAt: number }
 >();
 
+const citiesAvailabilityCache = new LruCache<string, CityAvailability[]>(
+  4,
+  5 * 60 * 1000
+);
+const pedestrianMapCache = new LruCache<string, PedestrianMapResponse>(
+  250,
+  3 * 60 * 1000
+);
+const pedestrianSeriesCache = new LruCache<string, PedestrianSeriesResponse>(
+  100,
+  3 * 60 * 1000
+);
+
 export async function getCitiesAvailabilityFromDb(): Promise<
   CityAvailability[]
 > {
-  const pool = getDbPool();
+  return citiesAvailabilityCache.getOrCompute("all", async () => {
+    const pool = getDbPool();
   const countsRes = await pool.query<{
     city: string;
     sensors_count: string;
@@ -106,6 +121,7 @@ export async function getCitiesAvailabilityFromDb(): Promise<
       lastEtlAt: etl?.finished_at ?? null,
       lastEtlWarning: etl?.warnings ?? null,
     };
+  });
   });
 }
 
@@ -377,6 +393,9 @@ export async function getPedestrianMapDataByDateFromDb(
     throw new Error(`Date invalide: ${date}`);
   }
   const clampedHour = Math.max(0, Math.min(23, Math.floor(hour)));
+  return pedestrianMapCache.getOrCompute(
+    `date:${city}:${date}:${clampedHour}`,
+    async () => {
   const pool = getDbPool();
 
   const [result, maxHourRes, profileRes] = await Promise.all([
@@ -477,6 +496,7 @@ export async function getPedestrianMapDataByDateFromDb(
     hourlyProfile,
     updatedAt: new Date().toISOString(),
   };
+  });
 }
 
 interface SeriesRawRow {
@@ -516,6 +536,9 @@ export async function getPedestrianMapDataByMonthFromDb(
     throw new Error(`Mois invalide: ${month}`);
   }
   const clampedHour = Math.max(0, Math.min(23, Math.floor(hour)));
+  return pedestrianMapCache.getOrCompute(
+    `month:${city}:${month}:${clampedHour}`,
+    async () => {
   const startDate = `${month}-01`;
   const yearStart = `${month.slice(0, 4)}-01-01`;
   const pool = getDbPool();
@@ -637,6 +660,7 @@ export async function getPedestrianMapDataByMonthFromDb(
     sensors,
     updatedAt: new Date().toISOString(),
   };
+  });
 }
 
 export async function getPedestrianSeriesFromDb(params: {
@@ -647,9 +671,11 @@ export async function getPedestrianSeriesFromDb(params: {
   year?: number;
   hour?: number;
 }): Promise<PedestrianSeriesResponse> {
-  const pool = getDbPool();
   const { mode } = params;
   const city = params.city ?? DEFAULT_CITY_ID;
+  const cacheKey = `${city}:${mode}:${params.date ?? ""}:${params.month ?? ""}:${params.year ?? ""}:${params.hour ?? ""}`;
+  return pedestrianSeriesCache.getOrCompute(cacheKey, async () => {
+  const pool = getDbPool();
 
   if (mode === "hourly") {
     const date =
@@ -853,6 +879,7 @@ export async function getPedestrianSeriesFromDb(params: {
   );
 
   return buildSeriesResponse("daily", res.rows);
+  });
 }
 
 function buildSeriesResponse(
@@ -951,6 +978,9 @@ export async function getPedestrianMapDataFromDb(
   city: CityId = DEFAULT_CITY_ID
 ): Promise<PedestrianMapResponse> {
   const clampedHour = Math.max(0, Math.min(23, Math.floor(hour)));
+  return pedestrianMapCache.getOrCompute(
+    `period:${city}:${period}:${clampedHour}`,
+    async () => {
   const buckets = await getDateBuckets(city);
   const targetDates = buckets[period];
   const baselineDates = buckets.weekday;
@@ -1038,4 +1068,5 @@ export async function getPedestrianMapDataFromDb(
     sensors,
     updatedAt: new Date().toISOString(),
   };
+  });
 }

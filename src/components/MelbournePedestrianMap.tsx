@@ -10,9 +10,15 @@ import SolarIndicator from "@/components/SolarIndicator";
 import { clampToCity } from "@/lib/city-map-geometry";
 import { cityMapStyle, addCityBoundary, switchCityBoundary, showPlanetOverview } from "@/lib/city-map-limits";
 import { createCartoonBuildingsLayer } from "@/lib/cartoon-buildings-layer";
-import { getCityConfig, resolveCityId, DEFAULT_CITY_ID, type CityId } from "@/lib/cities";
+import { cachedFetchJson, scheduleIdlePrefetch } from "@/lib/client-api-cache";
+import { CITY_ORDER, getCityConfig, resolveCityId, DEFAULT_CITY_ID, type CityId } from "@/lib/cities";
 import { applyMapTheme } from "@/lib/map-style";
 import { createPedestrianStickmenLayer } from "@/lib/pedestrian-stickmen-layer";
+import {
+  loadSavedQualityMode,
+  saveQualityMode,
+  type QualityMode,
+} from "@/lib/quality-settings";
 import { computeSolarPosition } from "@/lib/solar";
 import {
   SENSOR_CATEGORIES,
@@ -293,6 +299,7 @@ export default function MelbournePedestrianMap() {
 
   // Options controls
   const [is3DEnabled, setIs3DEnabled] = useState<boolean>(true);
+  const [qualityMode, setQualityMode] = useState<QualityMode>("auto");
   const [activeModes, setActiveModes] = useState<ActiveModes>({
     sensors: true,
     heatmap: false,
@@ -385,11 +392,11 @@ export default function MelbournePedestrianMap() {
   useEffect(() => {
     seriesCacheRef.current = null;
     const controller = new AbortController();
-    fetch(`/api/pedestrians/meta?city=${encodeURIComponent(selectedCity)}`, {
-      signal: controller.signal,
-    })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((meta: PedestrianMetaResponse | null) => {
+    cachedFetchJson<PedestrianMetaResponse>(
+      `/api/pedestrians/meta?city=${encodeURIComponent(selectedCity)}`,
+      { signal: controller.signal }
+    )
+      .then((meta) => {
         if (!meta) return;
         const targetDate = meta.defaultDate ?? meta.maxDate;
         const targetHour =
@@ -446,12 +453,9 @@ export default function MelbournePedestrianMap() {
           playbackMode === "yearly"
             ? `/api/pedestrians?city=${encodeURIComponent(selectedCity)}&month=${encodeURIComponent(activeYearMonth)}&hour=${hour}`
             : `/api/pedestrians?city=${encodeURIComponent(selectedCity)}&date=${encodeURIComponent(activeDate)}&hour=${hour}`;
-        const res = await fetch(url, { signal: controller.signal });
-        if (!res.ok) {
-          const payload = await res.json().catch(() => ({}));
-          throw new Error(payload.error || `Erreur API (${res.status})`);
-        }
-        const json = (await res.json()) as PedestrianMapResponse;
+        const json = await cachedFetchJson<PedestrianMapResponse>(url, {
+          signal: controller.signal,
+        });
         setData(json);
         if (typeof json.maxHour === "number") {
           setMaxHourForDate(json.maxHour);
@@ -479,6 +483,26 @@ export default function MelbournePedestrianMap() {
       controller.abort();
     };
   }, [selectedCity, playbackMode, activeDate, activeYearMonth, hour, isPlaying]);
+
+  // Idle background preloading: adjacent hours, other cities' metadata, and z14 tiles
+  useEffect(() => {
+    if (!mapReady || !initialDataLoaded || isPlaying) return;
+    const prevHour = (hour + 23) % 24;
+    const nextHour = (hour + 1) % 24;
+    const base =
+      playbackMode === "yearly"
+        ? `/api/pedestrians?city=${encodeURIComponent(selectedCity)}&month=${encodeURIComponent(activeYearMonth)}`
+        : `/api/pedestrians?city=${encodeURIComponent(selectedCity)}&date=${encodeURIComponent(activeDate)}`;
+    const urls = [
+      `${base}&hour=${nextHour}`,
+      `${base}&hour=${prevHour}`,
+      ...CITY_ORDER.filter((c) => c !== selectedCity).map(
+        (c) => `/api/pedestrians/meta?city=${encodeURIComponent(c)}`
+      ),
+    ];
+    buildingsLayerRef.current?.preloadCityTiles(cityFocusCenterRef.current);
+    return scheduleIdlePrefetch(urls);
+  }, [mapReady, initialDataLoaded, isPlaying, selectedCity, playbackMode, activeDate, activeYearMonth, hour]);
 
   // Hourly playback updates hour itself; only the other modes use it as input.
   const seriesHour = playbackMode === "hourly" ? null : hour;
@@ -620,11 +644,9 @@ export default function MelbournePedestrianMap() {
       Promise.resolve()
         .then(() => {
           if (!cancelled) setSeriesLoading(true);
-          return fetch(url, { signal: controller.signal });
-        })
-        .then(async (res) => {
-          if (!res.ok) throw new Error(`Erreur série (${res.status})`);
-          return (await res.json()) as PedestrianSeriesResponse;
+          return cachedFetchJson<PedestrianSeriesResponse>(url, {
+            signal: controller.signal,
+          });
         })
         .then((series) => {
           if (cancelled) return;
@@ -863,6 +885,11 @@ export default function MelbournePedestrianMap() {
       );
       stickmenLayerRef.current = stickmenLayer;
       map.addLayer(stickmenLayer);
+
+      const savedQuality = loadSavedQualityMode();
+      setQualityMode(savedQuality);
+      buildingsLayer.setQualityMode(savedQuality);
+      stickmenLayer.setQualityMode(savedQuality);
 
       // Sensor markers & halos
       map.addSource("pedestrian-sensors", {
@@ -1467,6 +1494,13 @@ export default function MelbournePedestrianMap() {
       <OptionsPanel
         is3DEnabled={is3DEnabled}
         onToggle3D={() => setIs3DEnabled((v) => !v)}
+        qualityMode={qualityMode}
+        onQualityModeChange={(nextMode) => {
+          setQualityMode(nextMode);
+          saveQualityMode(nextMode);
+          buildingsLayerRef.current?.setQualityMode(nextMode);
+          stickmenLayerRef.current?.setQualityMode(nextMode);
+        }}
         activeModes={activeModes}
         onToggleMode={(mode) => {
           setActiveModes((prev) => {

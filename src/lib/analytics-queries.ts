@@ -1,5 +1,6 @@
 import { DEFAULT_CITY_ID, resolveCityId, type CityId } from "@/lib/cities";
 import { getDbPool } from "@/lib/db";
+import { LruCache } from "@/lib/lru-cache";
 import {
   compareMatchedMonths,
   computeChainedIndex,
@@ -173,12 +174,24 @@ function directionToBearingDeg(dir: string | null): number | null {
   return null;
 }
 
+const analyticsMapCache = new LruCache<string, AnalyticsMapResponse>(
+  200,
+  5 * 60 * 1000
+);
+const sensorDetailCache = new LruCache<
+  number,
+  SensorDetailAnalyticsResponse | null
+>(150, 5 * 60 * 1000);
+
 export async function getAnalyticsMapData(
   mode: AnalyticsMode,
   year: number,
   hour: number,
   city: CityId = DEFAULT_CITY_ID
 ): Promise<AnalyticsMapResponse> {
+  return analyticsMapCache.getOrCompute(
+    `${city}:${mode}:${year}:${hour}`,
+    async () => {
   const pool = getDbPool();
 
   const [networkResult, monthly] = await Promise.all([
@@ -885,11 +898,13 @@ export async function getAnalyticsMapData(
     sensors,
     networkHistory,
   };
+  });
 }
 
 export async function getSensorAnalyticsDetail(
   locationId: number
 ): Promise<SensorDetailAnalyticsResponse | null> {
+  return sensorDetailCache.getOrCompute(locationId, async () => {
   const pool = getDbPool();
 
   const [sensorRes, summaryRes, yearlyRes, heatmapRes, monthlySeasonRes] =
@@ -1204,4 +1219,5 @@ export async function getSensorAnalyticsDetail(
     heatmap,
     hourlyDirection,
   };
+  });
 }

@@ -1,35 +1,35 @@
 import { CITY_RADIUS_METERS, COVERAGE_RADIUS_METERS, cityBounds, distanceMeters } from "@/lib/city-map-geometry";
 import * as maplibregl from "maplibre-gl";
-import { PbfReader } from "pbf";
-import { VectorTile } from "@mapbox/vector-tile";
 import * as THREE from "three";
 import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
 import { MELBOURNE_CBD_VIEW } from "@/lib/map-style";
 import type { SolarPosition } from "@/lib/solar";
+import { SpatialGrid } from "@/lib/spatial-grid";
+import { fetchCachedTileBuffer, hasTileInMemoryCache } from "@/lib/tile-cache";
+import { decodeZ14TileInWorker } from "@/lib/tile-decoder-client";
+import type { DecodedBuilding, RoadSegmentItem } from "@/lib/tile-decoder";
+import {
+  loadSavedQualityMode,
+  QUALITY_PRESETS,
+  resolveInitialQualityConfig,
+  type QualityMode,
+  type ResolvedQualityConfig,
+} from "@/lib/quality-settings";
 
 const TILE_JSON_URL = "https://tiles.openfreemap.org/planet";
 const SOURCE_ZOOM = 14;
 const MIN_3D_ZOOM = 14.1;
 const MAX_BUILDINGS = 1700;
 const MAX_TREES = 1200;
+const MAX_CACHED_BUILDING_GEOMETRIES = 4000;
+const MAX_CACHED_CITIES = 3;
 const SENSOR_RADIUS_METERS = COVERAGE_RADIUS_METERS;
 const SENSOR_RADIUS_SQ = SENSOR_RADIUS_METERS * SENSOR_RADIUS_METERS;
 const METERS_PER_DEG_LAT = 111_320;
-const ROAD_CLEARANCE_METERS_SQ = 3.5 * 3.5;
 
 function metersPerDegLon(lat: number): number {
   return METERS_PER_DEG_LAT * Math.max(0.2, Math.cos((lat * Math.PI) / 180));
 }
-
-const ROAD_CLASSES_FOR_CLEARANCE = new Set([
-  "primary",
-  "secondary",
-  "tertiary",
-  "trunk",
-  "motorway",
-  "minor",
-  "pedestrian",
-]);
 
 const AVENUE_TREE_ROAD_CLASSES = new Set([
   "primary",
@@ -41,33 +41,6 @@ const AVENUE_TREE_ROAD_CLASSES = new Set([
 export interface SensorPoint {
   lat: number;
   lon: number;
-}
-
-interface DecodedBuilding {
-  key: string;
-  centroidLon: number;
-  centroidLat: number;
-  minLon: number;
-  maxLon: number;
-  minLat: number;
-  maxLat: number;
-  rings: number[][][];
-  heightMeters: number;
-  baseMeters: number;
-  areaSqM: number;
-  colour?: string;
-}
-
-interface RoadSegmentItem {
-  ax: number;
-  ay: number;
-  bx: number;
-  by: number;
-  minLon: number;
-  maxLon: number;
-  minLat: number;
-  maxLat: number;
-  cls: string;
 }
 
 function hash01(seed: number): number {
@@ -107,59 +80,6 @@ function pointToSegmentDistSqMeters(
   const dx = px - t * vx;
   const dy = py - t * vy;
   return dx * dx + dy * dy;
-}
-
-function ringAreaApproxSqMeters(ring: number[][]): number {
-  if (ring.length < 3) return 0;
-  const mLon = metersPerDegLon(ring[0][1]);
-  let area = 0;
-  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
-    const xi = ring[i][0] * mLon;
-    const yi = ring[i][1] * METERS_PER_DEG_LAT;
-    const xj = ring[j][0] * mLon;
-    const yj = ring[j][1] * METERS_PER_DEG_LAT;
-    area += xj * yi - xi * yj;
-  }
-  return Math.abs(area) * 0.5;
-}
-
-function getRingInfo(ring: number[][]): {
-  centroid: [number, number];
-  minLon: number;
-  maxLon: number;
-  minLat: number;
-  maxLat: number;
-} | null {
-  if (!ring || ring.length < 3) return null;
-  let sumLon = 0;
-  let sumLat = 0;
-  let minLon = Infinity;
-  let maxLon = -Infinity;
-  let minLat = Infinity;
-  let maxLat = -Infinity;
-  const count =
-    ring.length > 3 &&
-    ring[0][0] === ring[ring.length - 1][0] &&
-    ring[0][1] === ring[ring.length - 1][1]
-      ? ring.length - 1
-      : ring.length;
-  for (let i = 0; i < count; i++) {
-    const lon = ring[i][0];
-    const lat = ring[i][1];
-    sumLon += lon;
-    sumLat += lat;
-    if (lon < minLon) minLon = lon;
-    if (lon > maxLon) maxLon = lon;
-    if (lat < minLat) minLat = lat;
-    if (lat > maxLat) maxLat = lat;
-  }
-  return {
-    centroid: [sumLon / count, sumLat / count],
-    minLon,
-    maxLon,
-    minLat,
-    maxLat,
-  };
 }
 
 function lonToTileX(lon: number, z: number): number {
@@ -357,11 +277,21 @@ export function createCartoonBuildingsLayer(
   setEnabled: (enabled: boolean) => void;
   setOrigin: (center: [number, number]) => void;
   setSunState: (sun: SolarPosition | null) => void;
+  setQualityMode: (mode: QualityMode) => void;
+  preloadCityTiles: (center: [number, number]) => void;
 } {
   let renderer: THREE.WebGLRenderer | null = null;
   let mapRef: maplibregl.Map | null = null;
   const camera = new THREE.Camera();
   const scene = new THREE.Scene();
+  const tempProjection = new THREE.Matrix4();
+
+  let qualityMode: QualityMode = loadSavedQualityMode();
+  let resolvedQuality: ResolvedQualityConfig = resolveInitialQualityConfig(qualityMode);
+  let autoTierDegraded = false;
+  let emaFrameMs = 16;
+  let lastRenderStartMs = 0;
+  let lastAdaptiveSwitchMs = 0;
 
   let coverageCenter = initialCenter;
   let originVersion = 0;
@@ -378,7 +308,7 @@ export function createCartoonBuildingsLayer(
   const sunLight = new THREE.DirectionalLight(0xfffdf6, 1.65);
   sunLight.position.set(160, 220, 320);
   sunLight.castShadow = true;
-  sunLight.shadow.mapSize.set(2048, 2048);
+  sunLight.shadow.mapSize.set(resolvedQuality.shadowMapSize, resolvedQuality.shadowMapSize);
   sunLight.shadow.camera.near = 20;
   sunLight.shadow.camera.far = 2800;
   sunLight.shadow.camera.left = -1050;
@@ -716,32 +646,139 @@ outgoingLight = mix(outgoingLight, uFogColor, aerialFog);
   scene.add(trunkInstanced);
   scene.add(canopyInstanced);
 
+  interface CachedBuildingGeo {
+    building: THREE.BufferGeometry;
+    edges: THREE.BufferGeometry | null;
+    penthouse: THREE.BufferGeometry | null;
+  }
+
+  interface WaterRingItem {
+    minLon: number;
+    maxLon: number;
+    minLat: number;
+    maxLat: number;
+    ring: number[][];
+  }
+
+  interface CityBuildingStore {
+    key: string;
+    loadedTileKeys: Set<string>;
+    loadingTileKeys: Set<string>;
+    decodedBuildings: DecodedBuilding[];
+    seenBuildingKeys: Set<string>;
+    buildingGrid: SpatialGrid<DecodedBuilding>;
+    decodedRoadSegments: RoadSegmentItem[];
+    seenRoadKeys: Set<string>;
+    roadGrid: SpatialGrid<RoadSegmentItem>;
+    geometryCache: Map<string, CachedBuildingGeo>;
+    waterGrid: SpatialGrid<WaterRingItem>;
+    waterTileCount: number;
+  }
+
+  function createCityStore(key: string): CityBuildingStore {
+    return {
+      key,
+      loadedTileKeys: new Set<string>(),
+      loadingTileKeys: new Set<string>(),
+      decodedBuildings: [],
+      seenBuildingKeys: new Set<string>(),
+      buildingGrid: new SpatialGrid<DecodedBuilding>(0.0005),
+      decodedRoadSegments: [],
+      seenRoadKeys: new Set<string>(),
+      roadGrid: new SpatialGrid<RoadSegmentItem>(0.0005),
+      geometryCache: new Map<string, CachedBuildingGeo>(),
+      waterGrid: new SpatialGrid<WaterRingItem>(0.001),
+      waterTileCount: -1,
+    };
+  }
+
+  function disposeCityStore(store: CityBuildingStore) {
+    for (const entry of store.geometryCache.values()) {
+      entry.building.dispose();
+      entry.edges?.dispose();
+      entry.penthouse?.dispose();
+    }
+    store.geometryCache.clear();
+    store.buildingGrid.clear();
+    store.roadGrid.clear();
+    store.waterGrid.clear();
+  }
+
+  function cityStoreKey(center: [number, number]): string {
+    return `${center[0].toFixed(2)}_${center[1].toFixed(2)}`;
+  }
+
+  const cityStores = new Map<string, CityBuildingStore>();
+  function getOrCreateCityStore(center: [number, number]): CityBuildingStore {
+    const key = cityStoreKey(center);
+    const existing = cityStores.get(key);
+    if (existing) {
+      cityStores.delete(key);
+      cityStores.set(key, existing);
+      return existing;
+    }
+    const created = createCityStore(key);
+    cityStores.set(key, created);
+    while (cityStores.size > MAX_CACHED_CITIES) {
+      const oldestKey = cityStores.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldestStore = cityStores.get(oldestKey);
+      if (oldestStore) disposeCityStore(oldestStore);
+      cityStores.delete(oldestKey);
+    }
+    return created;
+  }
+
+  let activeStore = getOrCreateCityStore(initialCenter);
+
   let is3DVisible = true;
   let isEnabled = true;
   let lastViewSignature = "";
+  let lastTreeSignature = "";
   let sensorPoints: SensorPoint[] = [];
   let selectedBuildingsSignature = "";
   let tileSyncTimer: ReturnType<typeof setTimeout> | null = null;
-  const geometryCache = new Map<string, { building: THREE.BufferGeometry; edges: THREE.BufferGeometry }>();
+  let lastAppliedFocusX = Infinity;
+  let lastAppliedFocusY = Infinity;
+  let lastShadowFocusX = Infinity;
+  let lastShadowFocusY = Infinity;
+  let sunDirty = true;
 
-  function clearGeometryCache() {
-    for (const { building, edges } of geometryCache.values()) {
-      building.dispose();
-      edges.dispose();
+  function markShadowDirty() {
+    if (renderer) {
+      renderer.shadowMap.needsUpdate = true;
     }
-    geometryCache.clear();
-    selectedBuildingsSignature = "";
+  }
+
+  function applyResolvedQuality(next: ResolvedQualityConfig) {
+    const prevShadowSize = resolvedQuality.shadowMapSize;
+    const prevShadowsEnabled = resolvedQuality.shadowsEnabled;
+    resolvedQuality = next;
+    sunLight.castShadow = next.shadowsEnabled && (currentSunState ? currentSunState.altitudeDeg > -2 : true);
+    if (next.shadowMapSize !== prevShadowSize || next.shadowsEnabled !== prevShadowsEnabled) {
+      sunLight.shadow.mapSize.set(next.shadowMapSize, next.shadowMapSize);
+      if (sunLight.shadow.map) {
+        sunLight.shadow.map.dispose();
+        sunLight.shadow.map = null;
+      }
+    }
+    lastViewSignature = "";
+    lastTreeSignature = "";
+    sunDirty = true;
+    markShadowDirty();
+  }
+
+  function setQualityMode(mode: QualityMode) {
+    qualityMode = mode;
+    autoTierDegraded = false;
+    applyResolvedQuality(resolveInitialQualityConfig(mode));
+    if (mapRef) syncBuildings(mapRef);
   }
 
   // Native z=14 unclipped building & road cache
   let tileUrlTemplate: string | null = null;
   let tileJsonPromise: Promise<string | null> | null = null;
-  const loadedTileKeys = new Set<string>();
-  const loadingTileKeys = new Set<string>();
-  const decodedBuildings: DecodedBuilding[] = [];
-  const seenBuildingKeys = new Set<string>();
-  const decodedRoadSegments: RoadSegmentItem[] = [];
-  const seenRoadKeys = new Set<string>();
+  let preloadAbortToken = 0;
 
   async function resolveTileTemplate(): Promise<string | null> {
     if (tileUrlTemplate) return tileUrlTemplate;
@@ -758,11 +795,71 @@ outgoingLight = mix(outgoingLight, uFogColor, aerialFog);
     return tileJsonPromise;
   }
 
+  function preloadCityTiles(center: [number, number]) {
+    if (typeof window === "undefined") return;
+    const token = ++preloadAbortToken;
+    const limits = cityBounds(center);
+    const xMin = lonToTileX(limits[0], SOURCE_ZOOM);
+    const xMax = lonToTileX(limits[2], SOURCE_ZOOM);
+    const yMin = latToTileY(limits[3], SOURCE_ZOOM);
+    const yMax = latToTileY(limits[1], SOURCE_ZOOM);
+
+    const coords: Array<[number, number]> = [];
+    for (let tx = xMin; tx <= xMax; tx++) {
+      for (let ty = yMin; ty <= yMax; ty++) {
+        coords.push([tx, ty]);
+      }
+    }
+
+    void resolveTileTemplate().then((tpl) => {
+      if (!tpl || token !== preloadAbortToken) return;
+      const urls = coords
+        .map(([tx, ty]) =>
+          tpl
+            .replace("{z}", String(SOURCE_ZOOM))
+            .replace("{x}", String(tx))
+            .replace("{y}", String(ty))
+        )
+        .filter((u) => !hasTileInMemoryCache(u));
+
+      let index = 0;
+      const scheduleNext = () => {
+        if (token !== preloadAbortToken || index >= urls.length) return;
+        const runBatch = () => {
+          if (token !== preloadAbortToken || index >= urls.length) return;
+          const batch = urls.slice(index, index + 2);
+          index += 2;
+          void Promise.all(batch.map((u) => fetchCachedTileBuffer(u))).finally(
+            scheduleNext
+          );
+        };
+        const ric = (
+          window as unknown as {
+            requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+          }
+        ).requestIdleCallback;
+        if (ric) {
+          ric(runBatch, { timeout: 1500 });
+        } else {
+          setTimeout(runBatch, 180);
+        }
+      };
+      scheduleNext();
+    });
+  }
+
   async function loadZ14Tile(x: number, y: number, map: maplibregl.Map) {
     const reqOriginVersion = originVersion;
+    const targetStore = activeStore;
+    const reqCoverageCenter: [number, number] = [coverageCenter[0], coverageCenter[1]];
     const tKey = `${SOURCE_ZOOM}/${x}/${y}`;
-    if (loadedTileKeys.has(tKey) || loadingTileKeys.has(tKey)) return;
-    loadingTileKeys.add(tKey);
+    if (
+      targetStore.loadedTileKeys.has(tKey) ||
+      targetStore.loadingTileKeys.has(tKey)
+    ) {
+      return;
+    }
+    targetStore.loadingTileKeys.add(tKey);
 
     try {
       const tpl = await resolveTileTemplate();
@@ -772,158 +869,60 @@ outgoingLight = mix(outgoingLight, uFogColor, aerialFog);
         .replace("{x}", String(x))
         .replace("{y}", String(y));
 
-      const res = await fetch(url);
-      if (!res.ok || reqOriginVersion !== originVersion) return;
-      const buf = await res.arrayBuffer();
-      if (reqOriginVersion !== originVersion) return;
-      const tile = new VectorTile(
-        new PbfReader(new Uint8Array(buf)) as unknown as ConstructorParameters<
-          typeof VectorTile
-        >[0]
+      const buf = await fetchCachedTileBuffer(url);
+      if (!buf || reqOriginVersion !== originVersion) return;
+
+      const decoded = await decodeZ14TileInWorker(
+        buf,
+        x,
+        y,
+        SOURCE_ZOOM,
+        reqCoverageCenter
       );
+      if (reqOriginVersion !== originVersion) return;
 
-      const tileRoadSegs: RoadSegmentItem[] = [];
-      const tLayer = tile.layers.transportation;
-      if (tLayer) {
-        for (let i = 0; i < tLayer.length; i++) {
-          const rf = tLayer.feature(i);
-          const cls = String(rf.properties?.class ?? "");
-          if (!ROAD_CLASSES_FOR_CLEARANCE.has(cls)) continue;
-          const gj = rf.toGeoJSON(x, y, SOURCE_ZOOM);
-          const g = gj.geometry;
-          const lines =
-            g.type === "LineString"
-              ? [g.coordinates]
-              : g.type === "MultiLineString"
-                ? g.coordinates
-                : [];
-          for (const line of lines) {
-            for (let li = 0; li < line.length - 1; li++) {
-              const a = line[li];
-              const b = line[li + 1];
-              const segItem: RoadSegmentItem = {
-                ax: a[0],
-                ay: a[1],
-                bx: b[0],
-                by: b[1],
-                minLon: Math.min(a[0], b[0]),
-                maxLon: Math.max(a[0], b[0]),
-                minLat: Math.min(a[1], b[1]),
-                maxLat: Math.max(a[1], b[1]),
-                cls,
-              };
-              tileRoadSegs.push(segItem);
-              const rKey = `${Math.round(a[0] * 1e5)}_${Math.round(a[1] * 1e5)}_${Math.round(b[0] * 1e5)}_${Math.round(b[1] * 1e5)}`;
-              if (!seenRoadKeys.has(rKey)) {
-                seenRoadKeys.add(rKey);
-                decodedRoadSegments.push(segItem);
-              }
-            }
-          }
+      for (const segItem of decoded.roadSegments) {
+        const rKey = `${Math.round(segItem.ax * 1e5)}_${Math.round(
+          segItem.ay * 1e5
+        )}_${Math.round(segItem.bx * 1e5)}_${Math.round(segItem.by * 1e5)}`;
+        if (!targetStore.seenRoadKeys.has(rKey)) {
+          targetStore.seenRoadKeys.add(rKey);
+          targetStore.decodedRoadSegments.push(segItem);
+          targetStore.roadGrid.insertBBox(
+            segItem.minLon,
+            segItem.maxLon,
+            segItem.minLat,
+            segItem.maxLat,
+            segItem
+          );
         }
       }
 
-      const bLayer = tile.layers.building;
-      if (bLayer) {
-        for (let i = 0; i < bLayer.length; i++) {
-          const bf = bLayer.feature(i);
-          const props = bf.properties;
-          if (props?.hide_3d === true || props?.hide_3d === 1) continue;
-
-          const rawBase = Number(props?.render_min_height ?? 0);
-          const baseMeters = Number.isFinite(rawBase) ? Math.max(0, rawBase) : 0;
-
-          const rawHeight = Number(props?.render_height ?? 12);
-          const heightMeters = Number.isFinite(rawHeight) ? rawHeight : 12;
-          if (heightMeters - baseMeters < 2.5) continue;
-
-          const colour =
-            typeof props?.colour === "string" ? props.colour : undefined;
-
-          const gj = bf.toGeoJSON(x, y, SOURCE_ZOOM);
-          const g = gj.geometry;
-          const polys =
-            g.type === "Polygon"
-              ? [g.coordinates]
-              : g.type === "MultiPolygon"
-                ? g.coordinates
-                : [];
-
-          for (const poly of polys) {
-            if (!poly.length || poly[0].length < 3) continue;
-            const info = getRingInfo(poly[0]);
-            if (!info) continue;
-            const { centroid } = info;
-            if (distanceMeters(coverageCenter, centroid) > CITY_RADIUS_METERS) continue;
-
-            const areaSqM = ringAreaApproxSqMeters(poly[0]);
-            if (
-              baseMeters < 1 &&
-              heightMeters <= 5.5 &&
-              areaSqM < 120 &&
-              tileRoadSegs.length > 0
-            ) {
-              let onRoad = false;
-              for (const rs of tileRoadSegs) {
-                if (
-                  rs.maxLon + 0.0001 < centroid[0] ||
-                  rs.minLon - 0.0001 > centroid[0] ||
-                  rs.maxLat + 0.0001 < centroid[1] ||
-                  rs.minLat - 0.0001 > centroid[1]
-                ) {
-                  continue;
-                }
-                if (
-                  pointToSegmentDistSqMeters(
-                    centroid[0],
-                    centroid[1],
-                    [rs.ax, rs.ay],
-                    [rs.bx, rs.by]
-                  ) <= ROAD_CLEARANCE_METERS_SQ
-                ) {
-                  onRoad = true;
-                  break;
-                }
-              }
-              if (onRoad) continue;
-            }
-
-            const bKey = `${Math.round(centroid[0] * 1e5)}_${Math.round(
-              centroid[1] * 1e5
-            )}_${Math.round(baseMeters)}_${Math.round(heightMeters)}_${poly[0].length}`;
-            if (seenBuildingKeys.has(bKey)) continue;
-            seenBuildingKeys.add(bKey);
-
-            decodedBuildings.push({
-              key: bKey,
-              centroidLon: centroid[0],
-              centroidLat: centroid[1],
-              minLon: info.minLon,
-              maxLon: info.maxLon,
-              minLat: info.minLat,
-              maxLat: info.maxLat,
-              rings: poly,
-              heightMeters,
-              baseMeters,
-              areaSqM,
-              colour,
-            });
-          }
-        }
+      for (const b of decoded.buildings) {
+        if (targetStore.seenBuildingKeys.has(b.key)) continue;
+        targetStore.seenBuildingKeys.add(b.key);
+        targetStore.decodedBuildings.push(b);
+        targetStore.buildingGrid.insertBBox(
+          b.minLon,
+          b.maxLon,
+          b.minLat,
+          b.maxLat,
+          b
+        );
       }
 
-      loadedTileKeys.add(tKey);
+      targetStore.loadedTileKeys.add(tKey);
       lastViewSignature = "";
       // Many tile requests finish together; rebuild once after the burst.
       if (tileSyncTimer) clearTimeout(tileSyncTimer);
       tileSyncTimer = setTimeout(() => {
         tileSyncTimer = null;
         if (mapRef === map && reqOriginVersion === originVersion) syncBuildings(map);
-      }, 80);
+      }, 60);
     } catch (error) {
       console.warn("Unable to load 3D building tile", error);
     } finally {
-      if (reqOriginVersion === originVersion) loadingTileKeys.delete(tKey);
+      targetStore.loadingTileKeys.delete(tKey);
     }
   }
 
@@ -948,7 +947,10 @@ outgoingLight = mix(outgoingLight, uFogColor, aerialFog);
     for (let tx = xMin; tx <= xMax; tx++) {
       for (let ty = yMin; ty <= yMax; ty++) {
         const key = `${SOURCE_ZOOM}/${tx}/${ty}`;
-        if (!loadedTileKeys.has(key) && !loadingTileKeys.has(key)) {
+        if (
+          !activeStore.loadedTileKeys.has(key) &&
+          !activeStore.loadingTileKeys.has(key)
+        ) {
           void loadZ14Tile(tx, ty, map);
         }
       }
@@ -1001,12 +1003,18 @@ outgoingLight = mix(outgoingLight, uFogColor, aerialFog);
     buildingGeos: THREE.BufferGeometry[],
     edgeGeos: THREE.BufferGeometry[]
   ) {
-    const cached = geometryCache.get(b.key);
+    const cache = activeStore.geometryCache;
+    const cached = cache.get(b.key);
     if (cached) {
-      geometryCache.delete(b.key);
-      geometryCache.set(b.key, cached);
+      cache.delete(b.key);
+      cache.set(b.key, cached);
       buildingGeos.push(cached.building);
-      edgeGeos.push(cached.edges);
+      if (resolvedQuality.enablePenthouses && cached.penthouse) {
+        buildingGeos.push(cached.penthouse);
+      }
+      if (resolvedQuality.enableEdges && cached.edges) {
+        edgeGeos.push(cached.edges);
+      }
       return;
     }
     const outerPts = ringToMeterPoints(b.rings[0]);
@@ -1035,7 +1043,9 @@ outgoingLight = mix(outgoingLight, uFogColor, aerialFog);
 
     const { color, archetype, seed } = parseArchitecturalMaterial(b);
     const edgesGeo = new THREE.EdgesGeometry(rawGeo, 24);
-    edgeGeos.push(edgesGeo);
+    if (resolvedQuality.enableEdges) {
+      edgeGeos.push(edgesGeo);
+    }
 
     const prepared = prepareBuildingGeometry(
       rawGeo,
@@ -1047,6 +1057,7 @@ outgoingLight = mix(outgoingLight, uFogColor, aerialFog);
     );
     buildingGeos.push(prepared);
 
+    let pentGeo: THREE.BufferGeometry | null = null;
     // Rooftop mechanical penthouse / HVAC volume on mid-to-tall flat buildings
     if (b.heightMeters >= 16 && b.areaSqM >= 220 && baseZ < 2) {
       const [cx, cy] = lngLatToMeters(b.centroidLon, b.centroidLat);
@@ -1058,7 +1069,7 @@ outgoingLight = mix(outgoingLight, uFogColor, aerialFog);
         pentRaw.rotateZ(seed * Math.PI);
         pentRaw.translate(cx, cy, roofZ + pH * 0.5);
         const pentColor = new THREE.Color(0x5b636e);
-        const pentGeo = prepareBuildingGeometry(
+        pentGeo = prepareBuildingGeometry(
           pentRaw,
           pentColor,
           roofZ,
@@ -1066,9 +1077,17 @@ outgoingLight = mix(outgoingLight, uFogColor, aerialFog);
           seed,
           4.0
         );
-        buildingGeos.push(pentGeo);
+        if (resolvedQuality.enablePenthouses) {
+          buildingGeos.push(pentGeo);
+        }
       }
     }
+
+    cache.set(b.key, {
+      building: prepared,
+      edges: edgesGeo,
+      penthouse: pentGeo,
+    });
   }
 
   function disposeMergedBuildings() {
@@ -1085,8 +1104,10 @@ outgoingLight = mix(outgoingLight, uFogColor, aerialFog);
   }
 
   function isPointInsideBuilding(lon: number, lat: number): boolean {
-    const pad = 0.00002;
-    for (const b of decodedBuildings) {
+    const pad = 0.00003;
+    const candidates = activeStore.buildingGrid.queryPoint(lon, lat, pad);
+    for (let i = 0; i < candidates.length; i++) {
+      const b = candidates[i];
       if (
         lon < b.minLon - pad ||
         lon > b.maxLon + pad ||
@@ -1102,8 +1123,10 @@ outgoingLight = mix(outgoingLight, uFogColor, aerialFog);
 
   function minDistSqToRoads(lon: number, lat: number): number {
     const pad = 0.00018;
+    const candidates = activeStore.roadGrid.queryPoint(lon, lat, pad);
     let best = Infinity;
-    for (const rs of decodedRoadSegments) {
+    for (let i = 0; i < candidates.length; i++) {
+      const rs = candidates[i];
       if (
         lon < rs.minLon - pad ||
         lon > rs.maxLon + pad ||
@@ -1123,10 +1146,78 @@ outgoingLight = mix(outgoingLight, uFogColor, aerialFog);
     return best;
   }
 
+  function refreshWaterGrid(map: maplibregl.Map) {
+    const tileCount = activeStore.loadedTileKeys.size;
+    if (activeStore.waterTileCount === tileCount) return;
+    activeStore.waterTileCount = tileCount;
+    activeStore.waterGrid.clear();
+
+    const waterFeatures = map.querySourceFeatures("openmaptiles", {
+      sourceLayer: "water",
+    });
+    for (const wf of waterFeatures) {
+      const g = wf.geometry;
+      const rings =
+        g.type === "Polygon"
+          ? [g.coordinates[0]]
+          : g.type === "MultiPolygon"
+            ? g.coordinates.map((p) => p[0])
+            : [];
+      for (const ring of rings) {
+        if (!ring || ring.length < 3) continue;
+        let minLon = Infinity;
+        let maxLon = -Infinity;
+        let minLat = Infinity;
+        let maxLat = -Infinity;
+        for (const c of ring) {
+          if (c[0] < minLon) minLon = c[0];
+          if (c[0] > maxLon) maxLon = c[0];
+          if (c[1] < minLat) minLat = c[1];
+          if (c[1] > maxLat) maxLat = c[1];
+        }
+        activeStore.waterGrid.insertBBox(minLon, maxLon, minLat, maxLat, {
+          minLon,
+          maxLon,
+          minLat,
+          maxLat,
+          ring,
+        });
+      }
+    }
+  }
+
+  function isPointInWater(lon: number, lat: number): boolean {
+    const candidates = activeStore.waterGrid.queryPoint(lon, lat, 0.00005);
+    for (let i = 0; i < candidates.length; i++) {
+      const w = candidates[i];
+      if (
+        lon < w.minLon ||
+        lon > w.maxLon ||
+        lat < w.minLat ||
+        lat > w.maxLat
+      ) {
+        continue;
+      }
+      if (pointInRing(lon, lat, w.ring)) return true;
+    }
+    return false;
+  }
+
   function syncTrees(
     map: maplibregl.Map,
     bounds: { west: number; east: number; south: number; north: number }
   ) {
+    const maxTrees = Math.min(MAX_TREES, resolvedQuality.maxTrees);
+    const treeSig = `${activeStore.key}_${activeStore.loadedTileKeys.size}_${bounds.west.toFixed(
+      3
+    )}_${bounds.south.toFixed(3)}_${bounds.east.toFixed(3)}_${bounds.north.toFixed(
+      3
+    )}_${maxTrees}`;
+    if (treeSig === lastTreeSignature) return;
+    lastTreeSignature = treeSig;
+
+    refreshWaterGrid(map);
+
     const parkFeatures = map.querySourceFeatures("openmaptiles", {
       sourceLayer: "park",
     });
@@ -1154,17 +1245,11 @@ outgoingLight = mix(outgoingLight, uFogColor, aerialFog);
       ...landcoverFeatures,
       ...landuseFeatures,
     ];
-    const blockerLayers = [
-      "water",
-      "road-fill-major",
-      "road-fill-minor",
-      "pedestrian-paving",
-    ].filter((id) => Boolean(map.getLayer(id)));
 
     const dummy = new THREE.Object3D();
     let treeCount = 0;
     const placedKeys = new Set<string>();
-    const placedMeters: Array<[number, number]> = [];
+    const placedGrid = new SpatialGrid<[number, number]>(0.0003);
 
     const tryPlaceTree = (
       lon: number,
@@ -1174,32 +1259,24 @@ outgoingLight = mix(outgoingLight, uFogColor, aerialFog);
       scaleRange: number,
       minSpacingMeters: number
     ) => {
-      if (treeCount >= MAX_TREES) return;
+      if (treeCount >= maxTrees) return;
       if (isPointInsideBuilding(lon, lat)) return;
-
-      if (blockerLayers.length > 0) {
-        const screenPt = map.project([lon, lat]);
-        if (screenPt.x >= 0 && screenPt.y >= 0) {
-          const blocked = map.queryRenderedFeatures(screenPt, {
-            layers: blockerLayers,
-          });
-          if (blocked.length > 0) return;
-        }
-      }
+      if (isPointInWater(lon, lat)) return;
 
       const tKey = `${Math.round(lon * 1e5)}_${Math.round(lat * 1e5)}`;
       if (placedKeys.has(tKey)) return;
 
       const [mx, my] = lngLatToMeters(lon, lat);
       const minSpSq = minSpacingMeters * minSpacingMeters;
-      for (const [px, py] of placedMeters) {
-        const dx = mx - px;
-        const dy = my - py;
+      const nearby = placedGrid.queryPoint(lon, lat, 0.00025);
+      for (let i = 0; i < nearby.length; i++) {
+        const dx = mx - nearby[i][0];
+        const dy = my - nearby[i][1];
         if (dx * dx + dy * dy < minSpSq) return;
       }
 
       placedKeys.add(tKey);
-      placedMeters.push([mx, my]);
+      placedGrid.insertPoint(lon, lat, [mx, my]);
 
       const scale = scaleMin + hash01(seed + 13) * scaleRange;
       dummy.position.set(mx, my, 0);
@@ -1218,7 +1295,7 @@ outgoingLight = mix(outgoingLight, uFogColor, aerialFog);
 
     // 1. Park & green-space canopy clusters
     for (const f of greenFeatures) {
-      if (treeCount >= MAX_TREES) break;
+      if (treeCount >= maxTrees) break;
 
       const rings =
         f.geometry.type === "Polygon"
@@ -1228,7 +1305,7 @@ outgoingLight = mix(outgoingLight, uFogColor, aerialFog);
             : [];
 
       for (const ring of rings) {
-        if (!ring || ring.length < 3 || treeCount >= MAX_TREES) continue;
+        if (!ring || ring.length < 3 || treeCount >= maxTrees) continue;
 
         let minLon = Infinity;
         let maxLon = -Infinity;
@@ -1253,7 +1330,7 @@ outgoingLight = mix(outgoingLight, uFogColor, aerialFog);
 
         for (let lon = startLon; lon <= cEast; lon += step) {
           for (let lat = startLat; lat <= cNorth; lat += step) {
-            if (treeCount >= MAX_TREES) break;
+            if (treeCount >= maxTrees) break;
             const seed = Math.round(lon * 1e5) * 31 + Math.round(lat * 1e5);
             const jLon = lon + (hash01(seed) - 0.5) * step * 0.7;
             const jLat = lat + (hash01(seed + 7) - 0.5) * step * 0.7;
@@ -1267,8 +1344,8 @@ outgoingLight = mix(outgoingLight, uFogColor, aerialFog);
     }
 
     // 2. Boulevard & street-alignment trees along major arteries
-    const avenueQuota = Math.min(MAX_TREES, treeCount + 480);
-    for (const rs of decodedRoadSegments) {
+    const avenueQuota = Math.min(maxTrees, treeCount + 480);
+    for (const rs of activeStore.decodedRoadSegments) {
       if (treeCount >= avenueQuota) break;
       if (!AVENUE_TREE_ROAD_CLASSES.has(rs.cls)) continue;
       if (
@@ -1328,6 +1405,7 @@ outgoingLight = mix(outgoingLight, uFogColor, aerialFog);
     if (canopyInstanced.instanceColor) {
       canopyInstanced.instanceColor.needsUpdate = true;
     }
+    markShadowDirty();
   }
 
   function updateCameraUniform(map: maplibregl.Map) {
@@ -1382,9 +1460,10 @@ outgoingLight = mix(outgoingLight, uFogColor, aerialFog);
       map
     );
 
-    const sig = `${decodedBuildings.length}_${loadedTileKeys.size}_${center.lng.toFixed(
+    const maxBuildings = Math.min(MAX_BUILDINGS, resolvedQuality.maxBuildings);
+    const sig = `${activeStore.key}_${activeStore.decodedBuildings.length}_${activeStore.loadedTileKeys.size}_${center.lng.toFixed(
       3
-    )}_${center.lat.toFixed(3)}_${zoom.toFixed(1)}_${sensorPoints.length}`;
+    )}_${center.lat.toFixed(3)}_${zoom.toFixed(1)}_${sensorPoints.length}_${maxBuildings}_${resolvedQuality.enableEdges ? 1 : 0}_${resolvedQuality.enablePenthouses ? 1 : 0}`;
     if (sig === lastViewSignature && mergedBuildingMesh) {
       return;
     }
@@ -1393,7 +1472,7 @@ outgoingLight = mix(outgoingLight, uFogColor, aerialFog);
     const maxDistSq = maxRadiusDeg * maxRadiusDeg;
     const candidates: { b: DecodedBuilding; distSq: number }[] = [];
 
-    for (const b of decodedBuildings) {
+    for (const b of activeStore.decodedBuildings) {
       const dLon = b.centroidLon - center.lng;
       const dLat = b.centroidLat - center.lat;
       const distSq = dLon * dLon + dLat * dLat;
@@ -1406,9 +1485,9 @@ outgoingLight = mix(outgoingLight, uFogColor, aerialFog);
     }
 
     candidates.sort((a, b) => a.distSq - b.distSq);
-    const limited = candidates.slice(0, MAX_BUILDINGS);
+    const limited = candidates.slice(0, maxBuildings);
 
-    const selection = limited.map(({ b }) => b.key).sort().join("|");
+    const selection = `${limited.map(({ b }) => b.key).sort().join("|")}_${resolvedQuality.enableEdges ? 1 : 0}_${resolvedQuality.enablePenthouses ? 1 : 0}`;
     if (selection !== selectedBuildingsSignature) {
       const buildingGeos: THREE.BufferGeometry[] = [];
       const edgeGeos: THREE.BufferGeometry[] = [];
@@ -1421,10 +1500,10 @@ outgoingLight = mix(outgoingLight, uFogColor, aerialFog);
 
       if (buildingGeos.length > 0) {
         const mergedMeshGeo = mergeGeometries(buildingGeos, false);
-        const mergedEdgeGeo = mergeGeometries(edgeGeos, false);
-
-        for (const g of buildingGeos) g.dispose();
-        for (const g of edgeGeos) g.dispose();
+        const mergedEdgeGeo =
+          resolvedQuality.enableEdges && edgeGeos.length > 0
+            ? mergeGeometries(edgeGeos, false)
+            : null;
 
         if (mergedMeshGeo) {
           mergedBuildingMesh = new THREE.Mesh(mergedMeshGeo, buildingMaterial);
@@ -1443,6 +1522,19 @@ outgoingLight = mix(outgoingLight, uFogColor, aerialFog);
       }
 
       selectedBuildingsSignature = selection;
+
+      // Evict stale geometryCache entries AFTER merging so geometries used above stay alive
+      while (activeStore.geometryCache.size > MAX_CACHED_BUILDING_GEOMETRIES) {
+        const oldest = activeStore.geometryCache.keys().next().value;
+        if (oldest === undefined) break;
+        const entry = activeStore.geometryCache.get(oldest)!;
+        entry.building.dispose();
+        entry.edges?.dispose();
+        entry.penthouse?.dispose();
+        activeStore.geometryCache.delete(oldest);
+      }
+
+      markShadowDirty();
     }
 
     const mapBounds = map.getBounds();
@@ -1474,6 +1566,17 @@ outgoingLight = mix(outgoingLight, uFogColor, aerialFog);
   }
 
   function applySunTransform() {
+    lastAppliedFocusX = camFocusX;
+    lastAppliedFocusY = camFocusY;
+    sunDirty = false;
+    if (
+      Math.hypot(camFocusX - lastShadowFocusX, camFocusY - lastShadowFocusY) > 35
+    ) {
+      lastShadowFocusX = camFocusX;
+      lastShadowFocusY = camFocusY;
+      markShadowDirty();
+    }
+
     shadowPlane.position.set(camFocusX, camFocusY, 0.2);
     shaderUniforms.uFocusPos.value.set(camFocusX, camFocusY);
 
@@ -1511,13 +1614,17 @@ outgoingLight = mix(outgoingLight, uFogColor, aerialFog);
 
     sunLight.color.set(sunColorHex);
     sunLight.intensity = sunIntensity;
-    sunLight.castShadow = altitudeDeg > -2;
+    sunLight.castShadow = resolvedQuality.shadowsEnabled && altitudeDeg > -2;
 
     hemiLight.color.set(ambientSkyHex);
     hemiLight.groundColor.set(ambientGroundHex);
     hemiLight.intensity = ambientIntensity;
 
-    shadowPlane.visible = isEnabled && is3DVisible && altitudeDeg > -2;
+    shadowPlane.visible =
+      isEnabled &&
+      is3DVisible &&
+      resolvedQuality.shadowsEnabled &&
+      altitudeDeg > -2;
     shadowPlaneMat.opacity = shadowOpacity;
 
     edgeMaterial.color.setHex(nightFactor > 0.5 ? 0x94a3b8 : 0x475569);
@@ -1533,24 +1640,15 @@ outgoingLight = mix(outgoingLight, uFogColor, aerialFog);
     shaderUniforms.uNightFactor.value = nightFactor;
     shaderUniforms.uOccupancyFactor.value = occupancyFactor;
 
-    if (isEnabled && is3DVisible && altitudeDeg > -3) {
-      const orbDist = 980;
-      sunGroup.position.set(
-        camFocusX + enuDirectionVector.x * orbDist,
-        camFocusY + enuDirectionVector.y * orbDist,
-        Math.max(14, enuDirectionVector.z * orbDist)
-      );
-      sunCoreMat.color.set(sunColorHex);
-      sunHaloMat.color.set(sunColorHex);
-      sunGroup.visible = true;
-    } else {
-      sunGroup.visible = false;
-    }
+    // Keep the 3D sun orb hidden so it doesn't float among buildings when navigating in 3D.
+    sunGroup.visible = false;
   }
 
   function setSunState(sun: SolarPosition | null) {
     currentSunState = sun;
+    sunDirty = true;
     applySunTransform();
+    markShadowDirty();
   }
 
   function setOrigin(center: [number, number]) {
@@ -1569,20 +1667,22 @@ outgoingLight = mix(outgoingLight, uFogColor, aerialFog);
       .scale(new THREE.Vector3(meterScale, -meterScale, meterScale));
     camFocusX = 0;
     camFocusY = 0;
+    lastAppliedFocusX = Infinity;
+    lastAppliedFocusY = Infinity;
+    lastShadowFocusX = Infinity;
+    lastShadowFocusY = Infinity;
     if (tileSyncTimer) clearTimeout(tileSyncTimer);
     tileSyncTimer = null;
     disposeMergedBuildings();
-    clearGeometryCache();
+    selectedBuildingsSignature = "";
     trunkInstanced.count = 0;
     canopyInstanced.count = 0;
-    decodedBuildings.length = 0;
-    seenBuildingKeys.clear();
-    decodedRoadSegments.length = 0;
-    seenRoadKeys.clear();
-    loadedTileKeys.clear();
-    loadingTileKeys.clear();
+    activeStore = getOrCreateCityStore(center);
     lastViewSignature = "";
+    lastTreeSignature = "";
+    sunDirty = true;
     applySunTransform();
+    markShadowDirty();
   }
 
   return {
@@ -1598,6 +1698,8 @@ outgoingLight = mix(outgoingLight, uFogColor, aerialFog);
     setEnabled,
     setOrigin,
     setSunState,
+    setQualityMode,
+    preloadCityTiles,
 
     onAdd(map, gl) {
       mapRef = map;
@@ -1608,14 +1710,46 @@ outgoingLight = mix(outgoingLight, uFogColor, aerialFog);
       });
       renderer.autoClear = false;
       renderer.shadowMap.enabled = true;
+      renderer.shadowMap.autoUpdate = false;
+      renderer.shadowMap.needsUpdate = true;
       renderer.shadowMap.type = THREE.PCFSoftShadowMap;
       renderer.toneMapping = THREE.ACESFilmicToneMapping;
       renderer.toneMappingExposure = 1.05;
+      sunDirty = true;
       applySunTransform();
     },
 
     render(_gl, options) {
       if (!renderer || !is3DVisible || !isEnabled) return;
+      const frameStart = performance.now();
+      if (lastRenderStartMs > 0) {
+        const delta = frameStart - lastRenderStartMs;
+        if (delta > 0 && delta < 250) {
+          emaFrameMs = emaFrameMs * 0.85 + delta * 0.15;
+          if (
+            qualityMode === "auto" &&
+            frameStart - lastAdaptiveSwitchMs > 2500
+          ) {
+            if (!autoTierDegraded && emaFrameMs > 32) {
+              autoTierDegraded = true;
+              lastAdaptiveSwitchMs = frameStart;
+              applyResolvedQuality({
+                ...QUALITY_PRESETS.eco,
+                maxBuildings: 1100,
+                maxTrees: 600,
+                enableEdges: false,
+                enablePenthouses: false,
+              });
+            } else if (autoTierDegraded && emaFrameMs < 18) {
+              autoTierDegraded = false;
+              lastAdaptiveSwitchMs = frameStart;
+              applyResolvedQuality(resolveInitialQualityConfig("auto"));
+            }
+          }
+        }
+      }
+      lastRenderStartMs = frameStart;
+
       if (mapRef) {
         const c = mapRef.getCenter();
         const [fx, fy] = lngLatToMeters(c.lng, c.lat);
@@ -1623,11 +1757,15 @@ outgoingLight = mix(outgoingLight, uFogColor, aerialFog);
         camFocusY = fy;
         updateCameraUniform(mapRef);
       }
-      applySunTransform();
+      if (
+        sunDirty ||
+        Math.hypot(camFocusX - lastAppliedFocusX, camFocusY - lastAppliedFocusY) > 1
+      ) {
+        applySunTransform();
+      }
       const matrix = options.defaultProjectionData.mainMatrix;
-      camera.projectionMatrix = new THREE.Matrix4()
-        .fromArray(matrix)
-        .multiply(modelMatrix);
+      tempProjection.fromArray(matrix).multiply(modelMatrix);
+      camera.projectionMatrix.copy(tempProjection);
 
       renderer.resetState();
       renderer.render(scene, camera);
@@ -1636,9 +1774,14 @@ outgoingLight = mix(outgoingLight, uFogColor, aerialFog);
     onRemove() {
       mapRef = null;
       originVersion += 1;
+      preloadAbortToken += 1;
       if (tileSyncTimer) clearTimeout(tileSyncTimer);
       tileSyncTimer = null;
       disposeMergedBuildings();
+      for (const store of cityStores.values()) {
+        disposeCityStore(store);
+      }
+      cityStores.clear();
       buildingMaterial.dispose();
       edgeMaterial.dispose();
       trunkGeo.dispose();
@@ -1651,11 +1794,6 @@ outgoingLight = mix(outgoingLight, uFogColor, aerialFog);
       sunCoreMat.dispose();
       sunHaloMat.dispose();
       sunHaloTex?.dispose();
-      decodedBuildings.length = 0;
-      seenBuildingKeys.clear();
-      decodedRoadSegments.length = 0;
-      seenRoadKeys.clear();
-      loadedTileKeys.clear();
       scene.clear();
       renderer = null;
     },

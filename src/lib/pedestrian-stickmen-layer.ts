@@ -4,8 +4,22 @@ import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js
 import { MELBOURNE_CBD_VIEW } from "@/lib/map-style";
 import type { SolarPosition } from "@/lib/solar";
 import type { WeightedStreetPath } from "@/lib/street-network";
+import {
+  loadSavedQualityMode,
+  resolveInitialQualityConfig,
+  type QualityMode,
+} from "@/lib/quality-settings";
 
 const MAX_PEDESTRIANS = 120_000;
+
+interface PathSample {
+  x: number;
+  y: number;
+  cosH: number;
+  sinH: number;
+  nx: number;
+  ny: number;
+}
 
 interface MeterPath {
   points: [number, number][];
@@ -153,8 +167,9 @@ function buildRealisticPersonGeometry(): THREE.BufferGeometry {
 }
 
 function samplePolylineFast(
-  agent: PedestrianAgent
-): { x: number; y: number; cosH: number; sinH: number; nx: number; ny: number } {
+  agent: PedestrianAgent,
+  out: PathSample
+): void {
   const { points, cumLengths, totalLengthMeters } = agent.path;
   const clamped = Math.max(0, Math.min(totalLengthMeters, agent.distAlong));
 
@@ -186,14 +201,12 @@ function samplePolylineFast(
   const cosH = agent.dir === 1 ? ux : -ux;
   const sinH = agent.dir === 1 ? uy : -uy;
 
-  return {
-    x: p0[0] + dx * t,
-    y: p0[1] + dy * t,
-    cosH,
-    sinH,
-    nx: -sinH,
-    ny: cosH,
-  };
+  out.x = p0[0] + dx * t;
+  out.y = p0[1] + dy * t;
+  out.cosH = cosH;
+  out.sinH = sinH;
+  out.nx = -sinH;
+  out.ny = cosH;
 }
 
 function computeSidewalkOffset(
@@ -231,11 +244,19 @@ export function createPedestrianStickmenLayer(
   setNightMode: (isNight: boolean) => void;
   setSunState: (sun: SolarPosition | null) => void;
   setSidewalkSide: (side: "left" | "right") => void;
+  setQualityMode: (mode: QualityMode) => void;
 } {
   let renderer: THREE.WebGLRenderer | null = null;
   let mapRef: maplibregl.Map | null = null;
   const camera = new THREE.Camera();
   const scene = new THREE.Scene();
+  const tempProjection = new THREE.Matrix4();
+  const reusableSample: PathSample = { x: 0, y: 0, cosH: 1, sinH: 0, nx: 0, ny: 1 };
+
+  const initialQuality = resolveInitialQualityConfig(loadSavedQualityMode());
+  let qualityDensityScale = initialQuality.maxPedestriansScale;
+  let targetFps = initialQuality.pedestrianTargetFps;
+  let repaintTimer: ReturnType<typeof setTimeout> | null = null;
 
   let originCenter: [number, number] = initialCenter;
   let origin = maplibregl.MercatorCoordinate.fromLngLat(originCenter, 0);
@@ -611,6 +632,12 @@ totalEmissiveRadiance += diffuseColor.rgb * (0.28 * uNightFactor);`
     currentSig = "";
   }
 
+  function setQualityMode(mode: QualityMode) {
+    const cfg = resolveInitialQualityConfig(mode);
+    qualityDensityScale = cfg.maxPedestriansScale;
+    targetFps = cfg.pedestrianTargetFps;
+  }
+
   return {
     id: "pedestrian-stickmen-3d",
     type: "custom",
@@ -623,6 +650,7 @@ totalEmissiveRadiance += diffuseColor.rgb * (0.28 * uNightFactor);`
     setNightMode,
     setSunState,
     setSidewalkSide,
+    setQualityMode,
 
     onAdd(map, gl) {
       mapRef = map;
@@ -656,7 +684,7 @@ totalEmissiveRadiance += diffuseColor.rgb * (0.28 * uNightFactor);`
         const a = agents[i];
         const totalLen = Math.max(10, a.path.totalLengthMeters);
 
-        const wantActive = a.activationThreshold <= targetActiveRatio;
+        const wantActive = a.activationThreshold <= targetActiveRatio * qualityDensityScale;
         a.fade += ((wantActive ? 1 : 0) - a.fade) * Math.min(1, dt * 7);
 
         a.distAlong += a.dir * a.speed * dt;
@@ -676,9 +704,9 @@ totalEmissiveRadiance += diffuseColor.rgb * (0.28 * uNightFactor);`
         const fadeIn = smoothstep(0, fadeFrac, progress);
         const fadeOut = smoothstep(0, fadeFrac, 1 - progress);
 
-        const sample = samplePolylineFast(a);
-        const px = sample.x + sample.nx * a.lateralOffset;
-        const py = sample.y + sample.ny * a.lateralOffset;
+        samplePolylineFast(a, reusableSample);
+        const px = reusableSample.x + reusableSample.nx * a.lateralOffset;
+        const py = reusableSample.y + reusableSample.ny * a.lateralOffset;
 
         const dVx = px - viewX;
         const dVy = py - viewY;
@@ -699,8 +727,8 @@ totalEmissiveRadiance += diffuseColor.rgb * (0.28 * uNightFactor);`
           Math.min(fadeIn, fadeOut);
         if (s < 0.04) continue;
 
-        const cs = sample.cosH * s;
-        const ss = sample.sinH * s;
+        const cs = reusableSample.cosH * s;
+        const ss = reusableSample.sinH * s;
 
         const off = count * 16;
         matArr[off] = cs;
@@ -736,17 +764,30 @@ totalEmissiveRadiance += diffuseColor.rgb * (0.28 * uNightFactor);`
       phaseAttr.needsUpdate = true;
 
       const matrix = options.defaultProjectionData.mainMatrix;
-      camera.projectionMatrix = new THREE.Matrix4()
-        .fromArray(matrix)
-        .multiply(modelMatrix);
+      tempProjection.fromArray(matrix).multiply(modelMatrix);
+      camera.projectionMatrix.copy(tempProjection);
 
       renderer.resetState();
       renderer.render(scene, camera);
 
-      mapRef?.triggerRepaint();
+      if (typeof document !== "undefined" && document.hidden) return;
+      if (targetFps >= 60) {
+        mapRef?.triggerRepaint();
+      } else if (!repaintTimer) {
+        repaintTimer = setTimeout(() => {
+          repaintTimer = null;
+          if (enabled && viewVisibleByZoom && agents.length > 0) {
+            mapRef?.triggerRepaint();
+          }
+        }, Math.round(1000 / targetFps));
+      }
     },
 
     onRemove() {
+      if (repaintTimer) {
+        clearTimeout(repaintTimer);
+        repaintTimer = null;
+      }
       personGeo.dispose();
       material.dispose();
       scene.clear();

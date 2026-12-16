@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { MapPin } from "lucide-react";
+import { cachedFetchJson } from "@/lib/client-api-cache";
 import {
   CITIES,
   CITY_ORDER,
@@ -24,9 +25,10 @@ export default function CitySwitcher({
 
   useEffect(() => {
     const controller = new AbortController();
-    fetch("/api/cities", { signal: controller.signal })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((payload: { cities?: CityAvailability[] } | null) => {
+    cachedFetchJson<{ cities?: CityAvailability[] }>("/api/cities", {
+      signal: controller.signal,
+    })
+      .then((payload) => {
         if (!payload?.cities) return;
         const map = {} as Record<CityId, CityAvailability>;
         for (const c of payload.cities) {
