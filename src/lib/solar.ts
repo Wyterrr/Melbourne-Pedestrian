@@ -5,8 +5,12 @@ export interface SolarPosition {
   azimuthDeg: number;
   compassLabel: string;
   directionVector: { x: number; y: number; z: number };
+  enuDirectionVector: { x: number; y: number; z: number };
   phase: SolarPhase;
   phaseLabel: string;
+  nightFactor: number;
+  goldenFactor: number;
+  occupancyFactor: number;
   sunColorHex: string;
   sunIntensity: number;
   ambientSkyHex: string;
@@ -33,6 +37,34 @@ function normalizeDeg(deg: number): number {
 
 function clamp01(v: number): number {
   return Math.max(0, Math.min(1, v));
+}
+
+function smoothstep01(edge0: number, edge1: number, x: number): number {
+  const t = clamp01((x - edge0) / (edge1 - edge0));
+  return t * t * (3 - 2 * t);
+}
+
+function computeOccupancyFactor(localHourFloat: number): number {
+  const h = ((localHourFloat % 24) + 24) % 24;
+  if (h >= 18.5 && h < 21.5) return 0.78;
+  if (h >= 21.5 && h < 23.0) {
+    return 0.78 - 0.3 * smoothstep01(21.5, 23.0, h);
+  }
+  if (h >= 23.0) {
+    return 0.48 - 0.15 * smoothstep01(23.0, 24.0, h);
+  }
+  if (h < 1.0) {
+    return 0.33 - 0.15 * smoothstep01(0.0, 1.0, h);
+  }
+  if (h < 4.5) return 0.18;
+  if (h < 6.5) {
+    return 0.18 + 0.37 * smoothstep01(4.5, 6.5, h);
+  }
+  if (h < 9.0) {
+    return 0.55 - 0.33 * smoothstep01(6.5, 9.0, h);
+  }
+  if (h < 16.5) return 0.22;
+  return 0.22 + 0.56 * smoothstep01(16.5, 18.5, h);
 }
 
 function lerpColorHex(hexA: string, hexB: string, t: number): string {
@@ -245,6 +277,18 @@ export function computeSolarPosition(params: {
     z: Math.sin(altRad),
   };
 
+  // Right-handed ENU space (+X = East, +Y = North, +Z = Up)
+  const enuDirectionVector = {
+    x: Math.cos(altRad) * Math.sin(azRad),
+    y: Math.cos(altRad) * Math.cos(azRad),
+    z: Math.sin(altRad),
+  };
+
+  const nightFactor = 1 - smoothstep01(-5, 8, altitudeDeg);
+  const goldenFactor =
+    smoothstep01(-4, 4, altitudeDeg) * (1 - smoothstep01(4, 16, altitudeDeg));
+  const occupancyFactor = computeOccupancyFactor(hour);
+
   let phase: SolarPhase;
   let phaseLabel: string;
   if (altitudeDeg >= 16) {
@@ -261,56 +305,60 @@ export function computeSolarPosition(params: {
     phaseLabel = "Nuit";
   }
 
-  // Palette dynamique du soleil, du ciel et de l'ambiance 3D
-  let sunColorHex = "#fffdf5";
+  // Palette dynamique naturelle du soleil, du ciel et de l'ambiance 3D
+  let sunColorHex = "#fffdf6";
   let sunIntensity = 1.65;
-  let ambientSkyHex = "#ffffff";
-  let ambientGroundHex = "#d8dee6";
-  let ambientIntensity = 1.75;
+  let ambientSkyHex = "#eef5fc";
+  let ambientGroundHex = "#cfd6df";
+  let ambientIntensity = 1.65;
   let shadowOpacity = 0.34;
-  let skyColorHex = "#c8ddf2";
-  let horizonColorHex = "#f5efe6";
-  let fogColorHex = "#f3f1eb";
+  let skyColorHex = "#8ec0ec";
+  let horizonColorHex = "#dce8f2";
+  let fogColorHex = "#e5e6e1";
 
   if (altitudeDeg >= 24) {
     const t = clamp01((altitudeDeg - 24) / 40);
-    sunColorHex = lerpColorHex("#fff4dc", "#fffef8", t);
-    sunIntensity = 1.55 + 0.3 * t;
-    ambientIntensity = 1.7 + 0.25 * t;
-    shadowOpacity = 0.32 + 0.06 * t;
-    skyColorHex = lerpColorHex("#bdd6f0", "#9bc4eb", t);
-    horizonColorHex = lerpColorHex("#f4ede2", "#eef3f7", t);
+    sunColorHex = lerpColorHex("#fff3d9", "#fffdf6", t);
+    sunIntensity = 1.55 + 0.32 * t;
+    ambientSkyHex = lerpColorHex("#dcebfa", "#eaf3fc", t);
+    ambientGroundHex = lerpColorHex("#c9d1db", "#d5dce4", t);
+    ambientIntensity = 1.55 + 0.25 * t;
+    shadowOpacity = 0.33 + 0.06 * t;
+    skyColorHex = lerpColorHex("#a6cdf0", "#7fb8ea", t);
+    horizonColorHex = lerpColorHex("#ece9e0", "#dfeaf2", t);
+    fogColorHex = lerpColorHex("#eae8e1", "#e4e8ec", t);
   } else if (altitudeDeg >= 0) {
     const t = clamp01(altitudeDeg / 24);
-    sunColorHex = lerpColorHex("#ff944d", "#fff4dc", t);
-    sunIntensity = 1.15 + 0.4 * t;
-    ambientSkyHex = lerpColorHex("#ffd7ba", "#ffffff", t);
-    ambientGroundHex = lerpColorHex("#cbd5e1", "#d8dee6", t);
-    ambientIntensity = 1.25 + 0.45 * t;
-    shadowOpacity = 0.42 - 0.1 * t;
-    skyColorHex = lerpColorHex("#d89c84", "#bdd6f0", t);
-    horizonColorHex = lerpColorHex("#f7c594", "#f4ede2", t);
+    sunColorHex = lerpColorHex("#ff964f", "#fff3d9", t);
+    sunIntensity = 1.1 + 0.45 * t;
+    ambientSkyHex = lerpColorHex("#ffcfa8", "#dcebfa", t);
+    ambientGroundHex = lerpColorHex("#b8c3d1", "#c9d1db", t);
+    ambientIntensity = 1.15 + 0.4 * t;
+    shadowOpacity = 0.44 - 0.11 * t;
+    skyColorHex = lerpColorHex("#cc8c74", "#a6cdf0", t);
+    horizonColorHex = lerpColorHex("#f4bd8d", "#ece9e0", t);
+    fogColorHex = lerpColorHex("#e6cab8", "#eae8e1", t);
   } else if (altitudeDeg >= -8) {
     const t = clamp01((altitudeDeg + 8) / 8);
-    sunColorHex = lerpColorHex("#64748b", "#ff944d", t);
-    sunIntensity = 0.2 + 0.95 * t;
-    ambientSkyHex = lerpColorHex("#93a8c4", "#ffd7ba", t);
-    ambientGroundHex = lerpColorHex("#64748b", "#cbd5e1", t);
-    ambientIntensity = 0.95 + 0.3 * t;
-    shadowOpacity = 0.06 + 0.36 * t;
-    skyColorHex = lerpColorHex("#1e293b", "#d89c84", t);
-    horizonColorHex = lerpColorHex("#475569", "#f7c594", t);
-    fogColorHex = lerpColorHex("#334155", "#e8dfd5", t);
+    sunColorHex = lerpColorHex("#475569", "#ff964f", t);
+    sunIntensity = 0.18 + 0.92 * t;
+    ambientSkyHex = lerpColorHex("#516888", "#ffcfa8", t);
+    ambientGroundHex = lerpColorHex("#334155", "#b8c3d1", t);
+    ambientIntensity = 0.8 + 0.35 * t;
+    shadowOpacity = 0.05 + 0.39 * t;
+    skyColorHex = lerpColorHex("#0f1a33", "#cc8c74", t);
+    horizonColorHex = lerpColorHex("#1e2e4d", "#f4bd8d", t);
+    fogColorHex = lerpColorHex("#141e33", "#e6cab8", t);
   } else {
-    sunColorHex = "#94a3b8";
-    sunIntensity = 0.25;
-    ambientSkyHex = "#8ea3bf";
-    ambientGroundHex = "#475569";
-    ambientIntensity = 0.95;
-    shadowOpacity = 0.05;
-    skyColorHex = "#0f172a";
-    horizonColorHex = "#334155";
-    fogColorHex = "#1e293b";
+    sunColorHex = "#64748b";
+    sunIntensity = 0.22;
+    ambientSkyHex = "#4f6587";
+    ambientGroundHex = "#243044";
+    ambientIntensity = 0.82;
+    shadowOpacity = 0.04;
+    skyColorHex = "#091124";
+    horizonColorHex = "#1a2845";
+    fogColorHex = "#0f172a";
   }
 
   const events = computeDailySunEvents(date, lat, lon, timeZone);
@@ -320,8 +368,12 @@ export function computeSolarPosition(params: {
     azimuthDeg,
     compassLabel: getCompassLabel(azimuthDeg),
     directionVector,
+    enuDirectionVector,
     phase,
     phaseLabel,
+    nightFactor,
+    goldenFactor,
+    occupancyFactor,
     sunColorHex,
     sunIntensity,
     ambientSkyHex,

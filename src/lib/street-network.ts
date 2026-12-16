@@ -8,6 +8,7 @@ export interface WeightedStreetSegment {
   intensity: number;
   count: number;
   directionRatio: number;
+  roadClass: string;
 }
 
 export interface WeightedStreetPath {
@@ -17,6 +18,12 @@ export interface WeightedStreetPath {
   totalLengthMeters: number;
   avgIntensity: number;
   directionRatio: number;
+  roadClass: string;
+}
+
+interface RawRoadLine {
+  coords: [number, number][];
+  roadClass: string;
 }
 
 const METERS_PER_DEG_LAT = 111_320;
@@ -94,11 +101,50 @@ function subdivideLine(
   return chunks;
 }
 
+function directionToCompassVector(dir: string | null): [number, number] | null {
+  if (!dir) return null;
+  const norm = dir.trim().toLowerCase();
+  if (norm === "north" || norm === "nord" || norm === "n") return [0, 1];
+  if (norm === "ne" || norm === "northeast" || norm === "nord-est") {
+    return [Math.SQRT1_2, Math.SQRT1_2];
+  }
+  if (norm === "east" || norm === "est" || norm === "e") return [1, 0];
+  if (norm === "se" || norm === "southeast" || norm === "sud-est") {
+    return [Math.SQRT1_2, -Math.SQRT1_2];
+  }
+  if (norm === "south" || norm === "sud" || norm === "s") return [0, -1];
+  if (norm === "sw" || norm === "so" || norm === "southwest" || norm === "sud-ouest") {
+    return [-Math.SQRT1_2, -Math.SQRT1_2];
+  }
+  if (norm === "west" || norm === "ouest" || norm === "w" || norm === "o") {
+    return [-1, 0];
+  }
+  if (norm === "nw" || norm === "no" || norm === "northwest" || norm === "nord-ouest") {
+    return [-Math.SQRT1_2, Math.SQRT1_2];
+  }
+  return null;
+}
+
+function alignRatioToPolyline(
+  rawDir1Ratio: number,
+  dir1Label: string | null,
+  polyVecX: number,
+  polyVecY: number
+): number {
+  const compVec = directionToCompassVector(dir1Label);
+  if (!compVec) return rawDir1Ratio;
+  const dot = polyVecX * compVec[0] + polyVecY * compVec[1];
+  // If polyline points opposite to sensor's direction_1 compass axis, invert ratio
+  return dot < 0 ? 1 - rawDir1Ratio : rawDir1Ratio;
+}
+
 function estimateTrafficAtPoint(
   lon: number,
   lat: number,
   sensors: SensorTraffic[],
-  maxSensorCount: number
+  maxSensorCount: number,
+  polyVecX = 0,
+  polyVecY = 0
 ): { intensity: number; count: number; directionRatio: number } | null {
   let weightedSum = 0;
   let weightTotal = 0;
@@ -126,42 +172,71 @@ function estimateTrafficAtPoint(
   if (intensity < 0.02) return null;
 
   const totalDir = nearestSensor.direction1Count + nearestSensor.direction2Count;
-  const directionRatio =
+  const rawRatio =
     totalDir > 0 ? nearestSensor.direction1Count / totalDir : 0.5;
+  const directionRatio =
+    polyVecX !== 0 || polyVecY !== 0
+      ? alignRatioToPolyline(rawRatio, nearestSensor.direction_1, polyVecX, polyVecY)
+      : rawRatio;
 
   return { intensity, count, directionRatio };
 }
 
-function getWalkableRoadLines(map: maplibregl.Map): [number, number][][] {
+function getWalkableRoadLines(map: maplibregl.Map): RawRoadLine[] {
   const sourceFeatures = map.querySourceFeatures("openmaptiles", {
     sourceLayer: "transportation",
   });
 
-  const features =
-    sourceFeatures.length > 0
-      ? sourceFeatures.filter((f) => {
-          const cls = String(
-            (f.properties as Record<string, unknown> | undefined)?.class ?? ""
-          );
-          return WALKABLE_ROAD_CLASSES.has(cls);
-        })
-      : (() => {
-          const roadLayers = ["road-fill-major", "road-fill-minor"].filter(
-            (id) => Boolean(map.getLayer(id))
-          );
-          return roadLayers.length > 0
-            ? map.queryRenderedFeatures({ layers: roadLayers })
-            : [];
-        })();
+  const lines: RawRoadLine[] = [];
 
-  const lines: [number, number][][] = [];
-  for (const f of features) {
-    const geom = f.geometry;
-    if (geom.type === "LineString") {
-      lines.push(geom.coordinates as [number, number][]);
-    } else if (geom.type === "MultiLineString") {
-      for (const line of geom.coordinates) {
-        lines.push(line as [number, number][]);
+  if (sourceFeatures.length > 0) {
+    for (const f of sourceFeatures) {
+      const props = f.properties as Record<string, unknown> | undefined;
+      const cls = String(props?.class ?? "");
+      if (!WALKABLE_ROAD_CLASSES.has(cls)) continue;
+      if (props?.indoor === 1 || props?.indoor === true) continue;
+      if (String(props?.subclass ?? "") === "cycleway") continue;
+
+      const geom = f.geometry;
+      if (geom.type === "LineString") {
+        lines.push({
+          coords: geom.coordinates as [number, number][],
+          roadClass: cls,
+        });
+      } else if (geom.type === "MultiLineString") {
+        for (const line of geom.coordinates) {
+          lines.push({
+            coords: line as [number, number][],
+            roadClass: cls,
+          });
+        }
+      }
+    }
+    return lines;
+  }
+
+  const fallbackLayerSpecs: Array<{ id: string; roadClass: string }> = [
+    { id: "road-fill-major", roadClass: "primary" },
+    { id: "road-fill-minor", roadClass: "minor" },
+    { id: "pedestrian-paving", roadClass: "pedestrian" },
+  ];
+  for (const spec of fallbackLayerSpecs) {
+    if (!map.getLayer(spec.id)) continue;
+    const features = map.queryRenderedFeatures({ layers: [spec.id] });
+    for (const f of features) {
+      const geom = f.geometry;
+      if (geom.type === "LineString") {
+        lines.push({
+          coords: geom.coordinates as [number, number][],
+          roadClass: spec.roadClass,
+        });
+      } else if (geom.type === "MultiLineString") {
+        for (const line of geom.coordinates) {
+          lines.push({
+            coords: line as [number, number][],
+            roadClass: spec.roadClass,
+          });
+        }
       }
     }
   }
@@ -205,8 +280,8 @@ export function extractWeightedStreetSegments(
   const seen = new Set<string>();
   const segments: WeightedStreetSegment[] = [];
 
-  for (const line of lines) {
-    const chunks = subdivideLine(line, CHUNK_LENGTH_METERS);
+  for (const { coords, roadClass } of lines) {
+    const chunks = subdivideLine(coords, CHUNK_LENGTH_METERS);
     for (const chunk of chunks) {
       const [a, b] = chunk;
       const midLon = (a[0] + b[0]) * 0.5;
@@ -215,11 +290,17 @@ export function extractWeightedStreetSegments(
       if (seen.has(key)) continue;
       seen.add(key);
 
+      const mLon = metersPerDegLon(midLat);
+      const vx = (b[0] - a[0]) * mLon;
+      const vy = (b[1] - a[1]) * METERS_PER_DEG_LAT;
+
       const est = estimateTrafficAtPoint(
         midLon,
         midLat,
         sensors,
-        maxSensorCount
+        maxSensorCount,
+        vx,
+        vy
       );
       if (!est) continue;
 
@@ -231,6 +312,7 @@ export function extractWeightedStreetSegments(
         intensity: est.intensity,
         count: est.count,
         directionRatio: est.directionRatio,
+        roadClass,
       });
     }
   }
@@ -250,7 +332,7 @@ export function extractContinuousStreetPaths(
   const seen = new Set<string>();
   const paths: WeightedStreetPath[] = [];
 
-  for (const line of lines) {
+  for (const { coords: line, roadClass } of lines) {
     if (line.length < 2) continue;
     const { cumLengths, total } = polylineLengthMeters(line);
     if (total < 8) continue;
@@ -264,7 +346,10 @@ export function extractContinuousStreetPaths(
     if (seen.has(key)) continue;
     seen.add(key);
 
-    // Sample evenly along the polyline (~every 60m)
+    const mLon = metersPerDegLon((first[1] + last[1]) * 0.5);
+    const polyVx = (last[0] - first[0]) * mLon;
+    const polyVy = (last[1] - first[1]) * METERS_PER_DEG_LAT;
+
     const sampleStep = Math.max(1, Math.floor(line.length / 5));
     let sumIntensity = 0;
     let sumDir = 0;
@@ -276,7 +361,9 @@ export function extractContinuousStreetPaths(
         pt[0],
         pt[1],
         sensors,
-        maxSensorCount
+        maxSensorCount,
+        polyVx,
+        polyVy
       );
       if (est) {
         sumIntensity += est.intensity;
@@ -288,7 +375,9 @@ export function extractContinuousStreetPaths(
       last[0],
       last[1],
       sensors,
-      maxSensorCount
+      maxSensorCount,
+      polyVx,
+      polyVy
     );
     if (lastEst) {
       sumIntensity += lastEst.intensity;
@@ -298,7 +387,6 @@ export function extractContinuousStreetPaths(
 
     if (validSamples === 0) continue;
 
-    // Only reject paths whose start, mid, and end are all buried inside non-road buildings
     if (hasBuildingLayer) {
       const checkPts = [first, midPt, last];
       let insideCount = 0;
@@ -323,10 +411,10 @@ export function extractContinuousStreetPaths(
       totalLengthMeters: total,
       avgIntensity: sumIntensity / validSamples,
       directionRatio: sumDir / validSamples,
+      roadClass,
     });
   }
 
-  // Guarantee every active sensor with traffic has at least one local walkable path nearby
   for (const sensor of sensors) {
     if (sensor.count <= 0) continue;
     const hasNearby = paths.some((p) => {
@@ -339,14 +427,29 @@ export function extractContinuousStreetPaths(
     const { cumLengths, total } = polylineLengthMeters(fallbackLine);
     if (total < 10) continue;
 
+    const first = fallbackLine[0];
+    const last = fallbackLine[fallbackLine.length - 1];
+    const mLon = metersPerDegLon(sensor.lat);
+    const polyVx = (last[0] - first[0]) * mLon;
+    const polyVy = (last[1] - first[1]) * METERS_PER_DEG_LAT;
+
     const totalDir = sensor.direction1Count + sensor.direction2Count;
+    const rawRatio = totalDir > 0 ? sensor.direction1Count / totalDir : 0.5;
+    const alignedRatio = alignRatioToPolyline(
+      rawRatio,
+      sensor.direction_1,
+      polyVx,
+      polyVy
+    );
+
     paths.push({
       id: `sensor_fallback_${sensor.location_id}`,
       points: fallbackLine,
       cumLengths,
       totalLengthMeters: total,
       avgIntensity: Math.min(1, sensor.count / Math.max(maxSensorCount, 1)),
-      directionRatio: totalDir > 0 ? sensor.direction1Count / totalDir : 0.5,
+      directionRatio: alignedRatio,
+      roadClass: "pedestrian",
     });
   }
 

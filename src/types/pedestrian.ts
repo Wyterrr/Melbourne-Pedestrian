@@ -32,6 +32,11 @@ export interface SensorTraffic extends SensorLocation {
   rank: number;
 }
 
+export interface HourlyProfilePoint {
+  hour: number;
+  total: number;
+}
+
 export interface PedestrianMapResponse {
   hour: number;
   maxHour?: number;
@@ -43,6 +48,7 @@ export interface PedestrianMapResponse {
   activeSensors: number;
   maxSensorCount: number;
   sensors: SensorTraffic[];
+  hourlyProfile?: HourlyProfilePoint[];
   updatedAt: string;
 }
 

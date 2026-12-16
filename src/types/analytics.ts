@@ -35,6 +35,11 @@ export interface AnalyticsSensorPoint {
   avgWeekend?: number | null;
   yearAvg?: number | null;
   allTimeAvg?: number | null;
+  matchedMonths?: number | null;
+  coverage?: number | null;
+  validDays?: number | null;
+  bearingDeg?: number | null;
+  dominantDirection?: string | null;
 }
 
 export interface NetworkYearPoint {
@@ -42,6 +47,9 @@ export interface NetworkYearPoint {
   activeSensors: number;
   avgPerSensor: number;
   totalCount: number;
+  coverage: number;
+  index: number | null;
+  matchedSensors: number;
 }
 
 export interface AnalyticsKpis {
@@ -59,6 +67,9 @@ export interface AnalyticsMapResponse {
   year: number;
   hour: number;
   availableYears: number[];
+  indexBaseYear: number | null;
+  comparisonWindowLabel: string | null;
+  methodologyNote: string;
   kpis: AnalyticsKpis;
   sensors: AnalyticsSensorPoint[];
   networkHistory: NetworkYearPoint[];
@@ -79,6 +90,14 @@ export interface SensorYearlyPoint {
   weekendAvg: number | null;
   totalCount: number;
   peakHourly: number;
+  validDays: number;
+  coverage: number;
+}
+
+export interface MonthlySeasonalityPoint {
+  month: number;
+  avgHourly: number;
+  validYears: number;
 }
 
 export interface SensorHourlyDirectionPoint {
@@ -104,18 +123,25 @@ export interface SensorDetailAnalyticsResponse {
   summary: {
     firstDate: string | null;
     lastDate: string | null;
+    validDays: number;
     totalAllTime: number;
     avgAllTime: number;
     avg2019: number | null;
     avgRecent: number | null;
     recoveryPct: number | null;
+    recoveryMatchedMonths: number | null;
+    recoveryWindowLabel: string | null;
     avgWeekday: number | null;
     avgWeekend: number | null;
     weekendDiffPct: number | null;
+    nightSharePct: number | null;
+    weekdayPeakHour: number | null;
+    weekendPeakHour: number | null;
     recordDayDate: string | null;
     recordDayTotal: number | null;
   };
   yearlyHistory: SensorYearlyPoint[];
+  monthlySeasonality: MonthlySeasonalityPoint[];
   heatmap: HeatmapCell[];
   hourlyDirection: SensorHourlyDirectionPoint[];
 }

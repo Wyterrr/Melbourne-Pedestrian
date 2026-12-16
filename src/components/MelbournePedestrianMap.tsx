@@ -241,6 +241,7 @@ export default function MelbournePedestrianMap() {
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<maplibregl.Map | null>(null);
   const initialCityViewRef = useRef(cityCfg.view);
+  const initialCityIdRef = useRef<CityId>(selectedCity);
   const cityFocusCenterRef = useRef<[number, number]>(cityCfg.view.center);
   const is3DEnabledRef = useRef<boolean>(true);
   const buildingsLayerRef = useRef<ReturnType<
@@ -392,6 +393,9 @@ export default function MelbournePedestrianMap() {
 
         buildingsLayerRef.current?.setOrigin(targetCenter);
         stickmenLayerRef.current?.setOrigin(targetCenter);
+        stickmenLayerRef.current?.setSidewalkSide(
+          selectedCity === "melbourne" ? "left" : "right"
+        );
         if (mapRef.current) {
           mapRef.current.flyTo({
             center: targetCenter,
@@ -710,13 +714,13 @@ export default function MelbournePedestrianMap() {
               ["linear"],
               ["get", "intensity"],
               0,
-              "#e4e4e7",
+              "#fde68a",
               0.35,
-              "#a1a1aa",
+              "#fb923c",
               0.7,
-              "#52525b",
+              "#ea580c",
               1,
-              "#18181b",
+              "#b91c1c",
             ],
             "line-width": [
               "interpolate",
@@ -735,11 +739,11 @@ export default function MelbournePedestrianMap() {
               ["linear"],
               ["get", "intensity"],
               0,
-              0.15,
+              0.2,
               0.5,
-              0.4,
+              0.46,
               1,
-              0.62,
+              0.68,
             ],
           },
         },
@@ -762,13 +766,13 @@ export default function MelbournePedestrianMap() {
               ["linear"],
               ["get", "intensity"],
               0,
-              "#d4d4d8",
+              "#fef08a",
               0.35,
-              "#71717a",
+              "#f97316",
               0.7,
-              "#27272a",
+              "#dc2626",
               1,
-              "#09090b",
+              "#991b1b",
             ],
             "line-width": [
               "interpolate",
@@ -792,8 +796,11 @@ export default function MelbournePedestrianMap() {
       buildingsLayerRef.current = buildingsLayer;
       map.addLayer(buildingsLayer);
 
-      // 3D animated walking stickmen layer (after buildings so depth buffer occludes behind buildings)
+      // 3D animated walking pedestrians layer (after buildings so depth buffer occludes behind buildings)
       const stickmenLayer = createPedestrianStickmenLayer(initialView.center);
+      stickmenLayer.setSidewalkSide(
+        initialCityIdRef.current === "melbourne" ? "left" : "right"
+      );
       stickmenLayerRef.current = stickmenLayer;
       map.addLayer(stickmenLayer);
 
@@ -969,20 +976,20 @@ export default function MelbournePedestrianMap() {
     [effectiveSunDate, effectiveSunHour, cityCfg.view.center, cityCfg.timeZone]
   );
 
-  // Sync 3D sun orb, dynamic building lighting/shadows, night basemap theme, and sky atmosphere
+  // Sync 3D sun orb, dynamic building lighting/shadows, continuous basemap theme, and sky atmosphere
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapReady) return;
 
     const isNight = solarPosition.phase === "night";
-    applyMapTheme(map, isNight);
+    applyMapTheme(map, solarPosition);
 
     if (buildingsLayerRef.current) {
       buildingsLayerRef.current.setSunState(is3DEnabled ? solarPosition : null);
     }
 
     if (stickmenLayerRef.current) {
-      stickmenLayerRef.current.setNightMode(isNight);
+      stickmenLayerRef.current.setSunState(solarPosition);
     }
 
     if (typeof map.setSky === "function") {
@@ -1039,6 +1046,9 @@ export default function MelbournePedestrianMap() {
 
     buildingsLayerRef.current?.setOrigin(cityCfg.view.center);
     stickmenLayerRef.current?.setOrigin(cityCfg.view.center);
+    stickmenLayerRef.current?.setSidewalkSide(
+      selectedCity === "melbourne" ? "left" : "right"
+    );
 
     mapRef.current.flyTo({
       center: cityCfg.view.center,
@@ -1371,6 +1381,8 @@ export default function MelbournePedestrianMap() {
         isPlaying={isPlaying}
         playbackProgress={isPlaying ? playbackProgress : 0}
         onTogglePlay={() => setIsPlaying((p) => !p)}
+        hourlyProfile={data?.hourlyProfile}
+        solar={solarPosition}
       />
 
       {/* Top-Right Options Card */}
@@ -1455,13 +1467,19 @@ export default function MelbournePedestrianMap() {
           {activeModes.heatmap && (
             <div className="flex flex-col gap-1 text-xs text-zinc-700">
               <span className="font-semibold text-zinc-900">
-                Affluence sur les rues (nuances de gris)
+                Flux thermique sur les axes
               </span>
               <div className="flex items-center gap-2">
                 <span className="font-mono text-[10px] text-zinc-500">
                   Calme
                 </span>
-                <div className="h-2.5 w-28 rounded-full border border-zinc-300 bg-gradient-to-r from-zinc-200 via-zinc-500 to-zinc-950" />
+                <div
+                  className="h-2.5 w-28 rounded-full border border-zinc-300"
+                  style={{
+                    background:
+                      "linear-gradient(90deg, #fef08a 0%, #f97316 48%, #dc2626 80%, #991b1b 100%)",
+                  }}
+                />
                 <span className="font-mono text-[10px] font-semibold text-zinc-900">
                   Dense
                 </span>
@@ -1475,7 +1493,7 @@ export default function MelbournePedestrianMap() {
                 •
               </span>
               <span className="font-semibold text-zinc-900">
-                Piétons animés (
+                Piétons 3D sur trottoirs (
                 {peopleDensityPercent === 100 ? "1:1" : `${peopleDensityPercent}%`})
               </span>
             </div>
