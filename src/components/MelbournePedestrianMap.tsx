@@ -7,9 +7,11 @@ import { Compass, Loader2 } from "lucide-react";
 import DataControlPanel from "@/components/DataControlPanel";
 import OptionsPanel from "@/components/OptionsPanel";
 import SolarIndicator from "@/components/SolarIndicator";
+import { clampToCity } from "@/lib/city-map-geometry";
+import { cityMapStyle, addCityBoundary, switchCityBoundary, showPlanetOverview } from "@/lib/city-map-limits";
 import { createCartoonBuildingsLayer } from "@/lib/cartoon-buildings-layer";
 import { getCityConfig, resolveCityId, DEFAULT_CITY_ID, type CityId } from "@/lib/cities";
-import { applyMapTheme, MONOCHROME_3D_STYLE } from "@/lib/map-style";
+import { applyMapTheme } from "@/lib/map-style";
 import { createPedestrianStickmenLayer } from "@/lib/pedestrian-stickmen-layer";
 import { computeSolarPosition } from "@/lib/solar";
 import {
@@ -260,6 +262,7 @@ export default function MelbournePedestrianMap() {
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<maplibregl.Map | null>(null);
   const initialCityViewRef = useRef(cityCfg.view);
+  const cityBoundaryCenterRef = useRef(cityCfg.view.center);
   const cityFocusCenterRef = useRef<[number, number]>(cityCfg.view.center);
   const is3DEnabledRef = useRef<boolean>(true);
   const buildingsLayerRef = useRef<ReturnType<
@@ -722,13 +725,17 @@ export default function MelbournePedestrianMap() {
     const initialView = initialCityViewRef.current;
     const map = new maplibregl.Map({
       container: mapContainerRef.current,
-      style: MONOCHROME_3D_STYLE,
+      style: cityMapStyle(initialView.center),
+      renderWorldCopies: false,
+      transformCameraUpdate: ({ center }) => ({
+        center: maplibregl.LngLat.convert(clampToCity(cityBoundaryCenterRef.current, [center.lng, center.lat])),
+      }),
       center: initialView.center,
       zoom: initialView.zoom,
       pitch: initialView.pitch,
       bearing: initialView.bearing,
       maxPitch: 60,
-      minZoom: 12.5,
+      minZoom: 9.5,
       maxZoom: 18.5,
     });
 
@@ -989,6 +996,7 @@ export default function MelbournePedestrianMap() {
       });
       map.once("idle", () => setInitialMapIdle(true));
 
+      addCityBoundary(map, initialView.center);
       setMapReady(true);
     });
 
@@ -1027,35 +1035,49 @@ export default function MelbournePedestrianMap() {
     const map = mapRef.current;
     if (!map || !mapReady) return;
 
-    const isNight = solarPosition.phase === "night";
-    applyMapTheme(map, isNight);
+    const syncAtmosphere = () => {
+      // React readiness can outlive a map instance during Fast Refresh.
+      // Wait for this instance's style, and retry once pending sources settle.
+      if (mapRef.current !== map || !map.isStyleLoaded()) return;
+      map.off("idle", syncAtmosphere);
 
-    if (buildingsLayerRef.current) {
-      buildingsLayerRef.current.setSunState(is3DEnabled ? solarPosition : null);
-    }
+      const isNight = solarPosition.phase === "night";
+      applyMapTheme(map, isNight);
 
-    if (stickmenLayerRef.current) {
-      stickmenLayerRef.current.setNightMode(isNight);
-    }
-
-    if (typeof map.setSky === "function") {
-      if (is3DEnabled) {
-        map.setSky({
-          "sky-color": solarPosition.skyColorHex,
-          "horizon-color": solarPosition.horizonColorHex,
-          "fog-color": solarPosition.fogColorHex,
-          "sky-horizon-blend": 0.85,
-        });
-      } else {
-        map.setSky({
-          "sky-color": isNight ? "#090d16" : "#f3f1eb",
-          "horizon-color": isNight ? "#0f172a" : "#f3f1eb",
-          "fog-color": isNight ? "#090d16" : "#f3f1eb",
-          "sky-horizon-blend": 0.5,
-        });
+      if (buildingsLayerRef.current) {
+        buildingsLayerRef.current.setSunState(is3DEnabled ? solarPosition : null);
       }
-    }
-    map.triggerRepaint();
+
+      if (stickmenLayerRef.current) {
+        stickmenLayerRef.current.setNightMode(isNight);
+      }
+
+      if (typeof map.setSky === "function") {
+        if (is3DEnabled) {
+          map.setSky({
+            "sky-color": solarPosition.skyColorHex,
+            "horizon-color": solarPosition.horizonColorHex,
+            "fog-color": solarPosition.fogColorHex,
+            "sky-horizon-blend": 0.85,
+          });
+        } else {
+          map.setSky({
+            "sky-color": isNight ? "#090d16" : "#f3f1eb",
+            "horizon-color": isNight ? "#0f172a" : "#f3f1eb",
+            "fog-color": isNight ? "#090d16" : "#f3f1eb",
+            "sky-horizon-blend": 0.5,
+          });
+        }
+      }
+      map.triggerRepaint();
+    };
+
+    map.on("idle", syncAtmosphere);
+    syncAtmosphere();
+
+    return () => {
+      map.off("idle", syncAtmosphere);
+    };
   }, [mapReady, is3DEnabled, solarPosition]);
 
   // Handle 3D ON/OFF toggle
@@ -1088,17 +1110,19 @@ export default function MelbournePedestrianMap() {
     if (!mapReady || !mapRef.current) return;
     if (prevCityRef.current === selectedCity) return;
     prevCityRef.current = selectedCity;
+    cityBoundaryCenterRef.current = cityCfg.view.center;
+    switchCityBoundary(mapRef.current, cityCfg.view.center);
+    buildingsLayerRef.current?.setCoverageCenter(cityCfg.view.center);
     cityFocusCenterRef.current = cityCfg.view.center;
 
     buildingsLayerRef.current?.setOrigin(cityCfg.view.center);
     stickmenLayerRef.current?.setOrigin(cityCfg.view.center);
 
-    mapRef.current.flyTo({
+    mapRef.current.jumpTo({
       center: cityCfg.view.center,
       zoom: cityCfg.view.zoom,
       pitch: is3DEnabled ? cityCfg.view.pitch : 0,
       bearing: cityCfg.view.bearing,
-      duration: 950,
     });
   }, [selectedCity, cityCfg, mapReady, is3DEnabled]);
 
@@ -1370,6 +1394,7 @@ export default function MelbournePedestrianMap() {
       {/* 3D Map Canvas */}
       <div ref={mapContainerRef} className="h-full w-full" />
 
+
       {/* Top-Left Data & Playback Control Card */}
       <DataControlPanel
         selectedCity={selectedCity}
@@ -1446,8 +1471,15 @@ export default function MelbournePedestrianMap() {
       />
 
       {/* Bottom-Left Dynamic Legend Card */}
-      {(activeModes.sensors || activeModes.heatmap || activeModes.people) && (
         <aside className="pointer-events-auto absolute bottom-4 left-4 z-10 flex flex-col gap-2 rounded-xl border-2 border-zinc-900/85 bg-white/95 px-3.5 py-2.5 shadow-[0_8px_24px_rgba(0,0,0,0.08)] backdrop-blur-md">
+          <div className="text-[10px] text-slate-700">
+            <p className="font-semibold">{cityCfg.name} · rayon de 10 km</p>
+            <button type="button" className="pointer-events-auto my-1 rounded border border-sky-200 bg-sky-50 px-2 py-1 font-semibold text-sky-800 hover:bg-sky-100" onClick={() => showPlanetOverview(mapRef.current, cityCfg.view.center, cityCfg.view.bearing)}>
+              Vue planète
+            </button>
+
+            <p><span className="mr-1 text-sky-500">━</span> Bord du fragment · espace au-delà</p>
+          </div>
           {activeModes.sensors && (
             <div className="flex flex-col gap-1.5 text-xs text-zinc-700">
               <div className="flex items-center justify-between gap-2">
@@ -1534,7 +1566,6 @@ export default function MelbournePedestrianMap() {
             </div>
           )}
         </aside>
-      )}
 
       {/* Bottom-Right: Solar Position HUD (3D) + Reset Camera */}
       <div className="pointer-events-none absolute right-14 bottom-4 z-10 flex flex-col items-end gap-2">

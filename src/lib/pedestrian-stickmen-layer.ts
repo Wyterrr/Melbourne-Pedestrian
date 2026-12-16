@@ -28,6 +28,20 @@ interface StickmanAgent {
   fade: number;
 }
 
+interface AgentGroup {
+  path: MeterPath;
+  agents: StickmanAgent[];
+}
+
+interface PathSample {
+  x: number;
+  y: number;
+  cosH: number;
+  sinH: number;
+  nx: number;
+  ny: number;
+}
+
 function hash01(seed: number): number {
   const x = Math.sin(seed * 12.9898 + 78.233) * 43758.5453;
   return x - Math.floor(x);
@@ -40,7 +54,7 @@ function smoothstep(edge0: number, edge1: number, x: number): number {
 
 /**
  * Lean ~84-triangle human walking silhouette (~6.0m tall at scale 1)
- * optimized for instancing up to 100k+ pedestrians at 60 FPS.
+ * shared by all instances; indexed vertices avoid redundant vertex processing.
  */
 function buildWalkingPersonGeometry(strideSign: 1 | -1): THREE.BufferGeometry {
   const parts: THREE.BufferGeometry[] = [];
@@ -94,24 +108,23 @@ function buildWalkingPersonGeometry(strideSign: 1 | -1): THREE.BufferGeometry {
   rightArm.translate(0, 0.64, shoulderZ);
   parts.push(rightArm);
 
-  const nonIndexed = parts.map((p) => {
-    const g = p.index ? p.toNonIndexed() : p;
-    g.deleteAttribute("uv");
-    g.deleteAttribute("normal");
-    if (g !== p) p.dispose();
-    return g;
-  });
-
-  const merged = mergeGeometries(nonIndexed, false);
-  for (const g of nonIndexed) g.dispose();
+  // Keep the indices: expanding every triangle repeats vertex work for every person.
+  for (const part of parts) {
+    part.deleteAttribute("uv");
+    part.deleteAttribute("normal");
+  }
+  const merged = mergeGeometries(parts, false);
+  for (const part of parts) part.dispose();
   return merged ?? new THREE.BufferGeometry();
 }
 
 function samplePolylineFast(
-  agent: StickmanAgent
-): { x: number; y: number; cosH: number; sinH: number; nx: number; ny: number } {
+  agent: StickmanAgent,
+  distance: number,
+  result: PathSample
+): void {
   const { points, cumLengths, totalLengthMeters } = agent.path;
-  const clamped = Math.max(0, Math.min(totalLengthMeters, agent.distAlong));
+  const clamped = Math.max(0, Math.min(totalLengthMeters, distance));
 
   let segIdx = agent.segHint;
   if (segIdx < 0 || segIdx >= cumLengths.length - 1) segIdx = 0;
@@ -138,14 +151,12 @@ function samplePolylineFast(
   const ux = dx * invLen;
   const uy = dy * invLen;
 
-  return {
-    x: p0[0] + dx * t,
-    y: p0[1] + dy * t,
-    cosH: agent.dir === 1 ? ux : -ux,
-    sinH: agent.dir === 1 ? uy : -uy,
-    nx: -uy,
-    ny: ux,
-  };
+  result.x = p0[0] + dx * t;
+  result.y = p0[1] + dy * t;
+  result.cosH = agent.dir === 1 ? ux : -ux;
+  result.sinH = agent.dir === 1 ? uy : -uy;
+  result.nx = -uy;
+  result.ny = ux;
 }
 
 export function createPedestrianStickmenLayer(
@@ -205,6 +216,12 @@ export function createPedestrianStickmenLayer(
 
   let enabled = false;
   let agents: StickmanAgent[] = [];
+  let groups: AgentGroup[] = [];
+  let simulationTime = 0;
+  const sample: PathSample = { x: 0, y: 0, cosH: 1, sinH: 0, nx: 0, ny: 1 };
+  const viewFrustum = new THREE.Frustum();
+  // Includes the full height and width of either walking pose.
+  const personBounds = new THREE.Sphere(new THREE.Vector3(), 5);
   let currentSig = "";
   let poolMaxTotal = 1;
   let targetActiveRatio = 1;
@@ -237,6 +254,7 @@ export function createPedestrianStickmenLayer(
 
     if (paths.length === 0 || totalCount <= 0) {
       agents = [];
+      groups = [];
       instancedPoseA.count = 0;
       instancedPoseB.count = 0;
       return;
@@ -250,6 +268,7 @@ export function createPedestrianStickmenLayer(
     );
     if (totalWeight <= 0) {
       agents = [];
+      groups = [];
       return;
     }
 
@@ -260,6 +279,7 @@ export function createPedestrianStickmenLayer(
     );
 
     const nextAgents: StickmanAgent[] = [];
+    const nextGroups: AgentGroup[] = [];
 
     for (let idx = 0; idx < paths.length; idx++) {
       if (nextAgents.length >= targetTotal) break;
@@ -296,12 +316,14 @@ export function createPedestrianStickmenLayer(
         halfSpan,
       };
 
+      const group: AgentGroup = { path: meterPath, agents: [] };
+      nextGroups.push(group);
       for (let i = 0; i < countForPath; i++) {
         if (nextAgents.length >= targetTotal) break;
         const seed = idx * 131 + i * 19 + 1;
         const dir: 1 | -1 = hash01(seed) < p.directionRatio ? 1 : -1;
 
-        nextAgents.push({
+        const agent: StickmanAgent = {
           path: meterPath,
           distAlong: hash01(seed + 3) * p.totalLengthMeters,
           dir,
@@ -312,11 +334,15 @@ export function createPedestrianStickmenLayer(
           segHint: 0,
           activationThreshold: hash01(seed + 97),
           fade: 1,
-        });
+        };
+        nextAgents.push(agent);
+        group.agents.push(agent);
       }
     }
 
     agents = nextAgents;
+    groups = nextGroups;
+    simulationTime = 0;
     lastFrameMs = performance.now();
     if (enabled) {
       mapRef?.triggerRepaint();
@@ -370,6 +396,7 @@ export function createPedestrianStickmenLayer(
       .makeTranslation(origin.x, origin.y, 0)
       .scale(new THREE.Vector3(meterScale, meterScale, meterScale));
     agents = [];
+    groups = [];
     currentSig = "";
     instancedPoseA.count = 0;
     instancedPoseB.count = 0;
@@ -411,6 +438,11 @@ export function createPedestrianStickmenLayer(
       const dt = Math.min(0.05, Math.max(0.001, (now - lastFrameMs) / 1000));
       lastFrameMs = now;
       const timeSec = now * 0.001;
+      simulationTime += dt;
+      camera.projectionMatrix
+        .fromArray(options.defaultProjectionData.mainMatrix)
+        .multiply(modelMatrix);
+      viewFrustum.setFromProjectionMatrix(camera.projectionMatrix);
 
       const viewRadiusSq = viewRadiusMeters * viewRadiusMeters;
       const fadeInner = viewRadiusMeters * 0.85;
@@ -420,91 +452,96 @@ export function createPedestrianStickmenLayer(
       let countA = 0;
       let countB = 0;
 
-      for (let i = 0; i < agents.length; i++) {
-        const a = agents[i];
-        const totalLen = Math.max(10, a.path.totalLengthMeters);
-
-        const wantActive = a.activationThreshold <= targetActiveRatio;
-        a.fade += ((wantActive ? 1 : 0) - a.fade) * Math.min(1, dt * 7);
-
-        a.distAlong += a.dir * a.speed * dt;
-        if (a.distAlong > totalLen) a.distAlong -= totalLen;
-        if (a.distAlong < 0) a.distAlong += totalLen;
-
-        if (a.fade < 0.03) continue;
-
-        // Broad-phase view-distance cull per path before sampling polyline
-        const pdx = a.path.midX - viewX;
-        const pdy = a.path.midY - viewY;
-        const maxPathDist = viewRadiusMeters + a.path.halfSpan + 8;
+      for (const group of groups) {
+        // Reject a whole street once, before touching any of its pedestrians.
+        const path = group.path;
+        const pdx = path.midX - viewX;
+        const pdy = path.midY - viewY;
+        const maxPathDist = viewRadiusMeters + path.halfSpan + 8;
         if (pdx * pdx + pdy * pdy > maxPathDist * maxPathDist) continue;
+        personBounds.center.set(path.midX, path.midY, 2);
+        personBounds.radius = path.halfSpan + 8;
+        if (!viewFrustum.intersectsSphere(personBounds)) continue;
+        personBounds.radius = 5;
 
-        const progress = a.distAlong / totalLen;
-        const fadeMeters = Math.min(18, totalLen * 0.18);
-        const fadeFrac = fadeMeters / totalLen;
-        const fadeIn = smoothstep(0, fadeFrac, progress);
-        const fadeOut = smoothstep(0, fadeFrac, 1 - progress);
+        for (const a of group.agents) {
+          const totalLen = Math.max(10, a.path.totalLengthMeters);
+          const wantActive = a.activationThreshold <= targetActiveRatio;
+          a.fade += ((wantActive ? 1 : 0) - a.fade) * Math.min(1, dt * 7);
+          if (a.fade < 0.03) continue;
 
-        const sample = samplePolylineFast(a);
-        const px = sample.x + sample.nx * a.lateralOffset;
-        const py = sample.y + sample.ny * a.lateralOffset;
+          // Absolute simulation time lets hidden streets keep moving without updates.
+          const distance = ((a.distAlong + a.dir * a.speed * simulationTime) % totalLen + totalLen) % totalLen;
+          const progress = distance / totalLen;
+          const fadeMeters = Math.min(18, totalLen * 0.18);
+          const fadeFrac = fadeMeters / totalLen;
+          const fadeIn = smoothstep(0, fadeFrac, progress);
+          const fadeOut = smoothstep(0, fadeFrac, 1 - progress);
 
-        // Exact view-distance cull & smooth edge fade
-        const dVx = px - viewX;
-        const dVy = py - viewY;
-        const distSq = dVx * dVx + dVy * dVy;
-        if (distSq > viewRadiusSq) continue;
+          samplePolylineFast(a, distance, sample);
+          const px = sample.x + sample.nx * a.lateralOffset;
+          const py = sample.y + sample.ny * a.lateralOffset;
 
-        let distFade = 1;
-        if (distSq > fadeInner * fadeInner) {
-          const dist = Math.sqrt(distSq);
-          distFade = 1 - smoothstep(fadeInner, viewRadiusMeters, dist);
-        }
+          personBounds.center.set(px, py, 2);
+          if (!viewFrustum.intersectsSphere(personBounds)) continue;
 
-        const s = a.baseScale * a.fade * distFade * Math.min(fadeIn, fadeOut);
-        if (s < 0.04) continue;
+          // Exact view-distance cull & smooth edge fade
+          const dVx = px - viewX;
+          const dVy = py - viewY;
+          const distSq = dVx * dVx + dVy * dVy;
+          if (distSq > viewRadiusSq) continue;
 
-        const cs = sample.cosH * s;
-        const ss = sample.sinH * s;
+          let distFade = 1;
+          if (distSq > fadeInner * fadeInner) {
+            const dist = Math.sqrt(distSq);
+            distFade = 1 - smoothstep(fadeInner, viewRadiusMeters, dist);
+          }
 
-        if (Math.sin(timeSec * 9 + a.phase) >= 0) {
-          const off = countA * 16;
-          arrA[off] = cs;
-          arrA[off + 1] = ss;
-          arrA[off + 2] = 0;
-          arrA[off + 3] = 0;
-          arrA[off + 4] = -ss;
-          arrA[off + 5] = cs;
-          arrA[off + 6] = 0;
-          arrA[off + 7] = 0;
-          arrA[off + 8] = 0;
-          arrA[off + 9] = 0;
-          arrA[off + 10] = s;
-          arrA[off + 11] = 0;
-          arrA[off + 12] = px;
-          arrA[off + 13] = py;
-          arrA[off + 14] = 0;
-          arrA[off + 15] = 1;
-          countA++;
-        } else {
-          const off = countB * 16;
-          arrB[off] = cs;
-          arrB[off + 1] = ss;
-          arrB[off + 2] = 0;
-          arrB[off + 3] = 0;
-          arrB[off + 4] = -ss;
-          arrB[off + 5] = cs;
-          arrB[off + 6] = 0;
-          arrB[off + 7] = 0;
-          arrB[off + 8] = 0;
-          arrB[off + 9] = 0;
-          arrB[off + 10] = s;
-          arrB[off + 11] = 0;
-          arrB[off + 12] = px;
-          arrB[off + 13] = py;
-          arrB[off + 14] = 0;
-          arrB[off + 15] = 1;
-          countB++;
+          const s = a.baseScale * a.fade * distFade * Math.min(fadeIn, fadeOut);
+          if (s < 0.04) continue;
+
+          const cs = sample.cosH * s;
+          const ss = sample.sinH * s;
+
+          if (Math.sin(timeSec * 9 + a.phase) >= 0) {
+            const off = countA * 16;
+            arrA[off] = cs;
+            arrA[off + 1] = ss;
+            arrA[off + 2] = 0;
+            arrA[off + 3] = 0;
+            arrA[off + 4] = -ss;
+            arrA[off + 5] = cs;
+            arrA[off + 6] = 0;
+            arrA[off + 7] = 0;
+            arrA[off + 8] = 0;
+            arrA[off + 9] = 0;
+            arrA[off + 10] = s;
+            arrA[off + 11] = 0;
+            arrA[off + 12] = px;
+            arrA[off + 13] = py;
+            arrA[off + 14] = 0;
+            arrA[off + 15] = 1;
+            countA++;
+          } else {
+            const off = countB * 16;
+            arrB[off] = cs;
+            arrB[off + 1] = ss;
+            arrB[off + 2] = 0;
+            arrB[off + 3] = 0;
+            arrB[off + 4] = -ss;
+            arrB[off + 5] = cs;
+            arrB[off + 6] = 0;
+            arrB[off + 7] = 0;
+            arrB[off + 8] = 0;
+            arrB[off + 9] = 0;
+            arrB[off + 10] = s;
+            arrB[off + 11] = 0;
+            arrB[off + 12] = px;
+            arrB[off + 13] = py;
+            arrB[off + 14] = 0;
+            arrB[off + 15] = 1;
+            countB++;
+          }
         }
       }
 
@@ -513,16 +550,11 @@ export function createPedestrianStickmenLayer(
 
       instancedPoseA.instanceMatrix.clearUpdateRanges();
       if (countA > 0) instancedPoseA.instanceMatrix.addUpdateRange(0, countA * 16);
-      instancedPoseA.instanceMatrix.needsUpdate = true;
+      if (countA > 0) instancedPoseA.instanceMatrix.needsUpdate = true;
 
       instancedPoseB.instanceMatrix.clearUpdateRanges();
       if (countB > 0) instancedPoseB.instanceMatrix.addUpdateRange(0, countB * 16);
-      instancedPoseB.instanceMatrix.needsUpdate = true;
-
-      const matrix = options.defaultProjectionData.mainMatrix;
-      camera.projectionMatrix = new THREE.Matrix4()
-        .fromArray(matrix)
-        .multiply(modelMatrix);
+      if (countB > 0) instancedPoseB.instanceMatrix.needsUpdate = true;
 
       renderer.resetState();
       renderer.render(scene, camera);
@@ -531,11 +563,15 @@ export function createPedestrianStickmenLayer(
     },
 
     onRemove() {
+      instancedPoseA.dispose();
+      instancedPoseB.dispose();
       poseAGeo.dispose();
       poseBGeo.dispose();
       material.dispose();
       scene.clear();
       agents = [];
+      groups = [];
+      renderer?.dispose();
       renderer = null;
       mapRef = null;
     },

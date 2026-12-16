@@ -1,3 +1,4 @@
+import { CITY_RADIUS_METERS, COVERAGE_RADIUS_METERS, cityBounds, distanceMeters } from "@/lib/city-map-geometry";
 import * as maplibregl from "maplibre-gl";
 import { PbfReader } from "pbf";
 import { VectorTile } from "@mapbox/vector-tile";
@@ -10,8 +11,9 @@ const TILE_JSON_URL = "https://tiles.openfreemap.org/planet";
 const SOURCE_ZOOM = 14;
 const MIN_3D_ZOOM = 14.1;
 const MAX_BUILDINGS = 1600;
+const MAX_CACHED_BUILDING_GEOMETRIES = 4000;
 const MAX_TREES = 400;
-const SENSOR_RADIUS_METERS = 1050;
+const SENSOR_RADIUS_METERS = COVERAGE_RADIUS_METERS;
 const SENSOR_RADIUS_SQ = SENSOR_RADIUS_METERS * SENSOR_RADIUS_METERS;
 const METERS_PER_DEG_LAT = 111_320;
 const ROAD_CLEARANCE_METERS_SQ = 3.5 * 3.5;
@@ -128,6 +130,7 @@ export function createCartoonBuildingsLayer(
 ): maplibregl.CustomLayerInterface & {
   syncBuildings: (map: maplibregl.Map) => void;
   setSensorPoints: (points: SensorPoint[]) => void;
+  setCoverageCenter: (center: [number, number]) => void;
   setEnabled: (enabled: boolean) => void;
   setOrigin: (center: [number, number]) => void;
   setSunState: (sun: SolarPosition | null) => void;
@@ -137,6 +140,7 @@ export function createCartoonBuildingsLayer(
   const camera = new THREE.Camera();
   const scene = new THREE.Scene();
 
+  let coverageCenter = initialCenter;
   let originVersion = 0;
   let originCenter: [number, number] = initialCenter;
   let origin = maplibregl.MercatorCoordinate.fromLngLat(originCenter, 0);
@@ -285,6 +289,18 @@ export function createCartoonBuildingsLayer(
   let isEnabled = true;
   let lastViewSignature = "";
   let sensorPoints: SensorPoint[] = [];
+  let selectedBuildingsSignature = "";
+  let tileSyncTimer: ReturnType<typeof setTimeout> | null = null;
+  const geometryCache = new Map<string, { building: THREE.BufferGeometry; edges: THREE.BufferGeometry }>();
+
+  function clearGeometryCache() {
+    for (const { building, edges } of geometryCache.values()) {
+      building.dispose();
+      edges.dispose();
+    }
+    geometryCache.clear();
+    selectedBuildingsSignature = "";
+  }
 
   // Native z=14 unclipped building cache
   let tileUrlTemplate: string | null = null;
@@ -383,7 +399,7 @@ export function createCartoonBuildingsLayer(
           for (const poly of polys) {
             if (!poly.length || poly[0].length < 3) continue;
             const centroid = getRingCentroid(poly[0]);
-            if (!centroid) continue;
+            if (!centroid || distanceMeters(coverageCenter, centroid) > CITY_RADIUS_METERS) continue;
 
             const areaSqM = ringAreaApproxSqMeters(poly[0]);
             if (heightMeters <= 5.5 && areaSqM < 120 && roadSegs.length > 0) {
@@ -428,9 +444,16 @@ export function createCartoonBuildingsLayer(
 
       loadedTileKeys.add(tKey);
       lastViewSignature = "";
-      syncBuildings(map);
+      // Many tile requests finish together; rebuild once after the burst.
+      if (tileSyncTimer) clearTimeout(tileSyncTimer);
+      tileSyncTimer = setTimeout(() => {
+        tileSyncTimer = null;
+        if (mapRef === map && reqOriginVersion === originVersion) syncBuildings(map);
+      }, 80);
+    } catch (error) {
+      console.warn("Unable to load 3D building tile", error);
     } finally {
-      loadingTileKeys.delete(tKey);
+      if (reqOriginVersion === originVersion) loadingTileKeys.delete(tKey);
     }
   }
 
@@ -441,6 +464,12 @@ export function createCartoonBuildingsLayer(
     north: number,
     map: maplibregl.Map
   ) {
+    const limits = cityBounds(coverageCenter);
+    west = Math.max(west, limits[0]);
+    south = Math.max(south, limits[1]);
+    east = Math.min(east, limits[2]);
+    north = Math.min(north, limits[3]);
+    if (west > east || south > north) return;
     const xMin = lonToTileX(west, SOURCE_ZOOM);
     const xMax = lonToTileX(east, SOURCE_ZOOM);
     const yMin = latToTileY(north, SOURCE_ZOOM);
@@ -502,6 +531,14 @@ export function createCartoonBuildingsLayer(
     buildingGeos: THREE.BufferGeometry[],
     edgeGeos: THREE.BufferGeometry[]
   ) {
+    const cached = geometryCache.get(b.key);
+    if (cached) {
+      geometryCache.delete(b.key);
+      geometryCache.set(b.key, cached);
+      buildingGeos.push(cached.building);
+      edgeGeos.push(cached.edges);
+      return;
+    }
     const outerPts = ringToMeterPoints(b.rings[0]);
     if (outerPts.length < 3) return;
 
@@ -528,6 +565,7 @@ export function createCartoonBuildingsLayer(
     }
 
     const edgesGeo = new THREE.EdgesGeometry(geometry, 15);
+    geometryCache.set(b.key, { building: geometry, edges: edgesGeo });
     buildingGeos.push(geometry);
     edgeGeos.push(edgesGeo);
   }
@@ -629,7 +667,7 @@ export function createCartoonBuildingsLayer(
             const jLon = lon + (hash01(seed) - 0.5) * step * 0.7;
             const jLat = lat + (hash01(seed + 7) - 0.5) * step * 0.7;
 
-            if (!pointInRing(jLon, jLat, ring)) continue;
+            if (distanceMeters(coverageCenter, [jLon, jLat]) > CITY_RADIUS_METERS || !pointInRing(jLon, jLat, ring)) continue;
 
             if (blockerLayers.length > 0) {
               const screenPt = map.project([jLon, jLat]);
@@ -726,35 +764,46 @@ export function createCartoonBuildingsLayer(
     candidates.sort((a, b) => a.distSq - b.distSq);
     const limited = candidates.slice(0, MAX_BUILDINGS);
 
-    const buildingGeos: THREE.BufferGeometry[] = [];
-    const edgeGeos: THREE.BufferGeometry[] = [];
+    const selection = limited.map(({ b }) => b.key).sort().join("|");
+    if (selection !== selectedBuildingsSignature) {
+      const buildingGeos: THREE.BufferGeometry[] = [];
+      const edgeGeos: THREE.BufferGeometry[] = [];
 
-    for (const { b } of limited) {
-      buildExtrudedBuilding(b, buildingGeos, edgeGeos);
-    }
-
-    disposeMergedBuildings();
-
-    if (buildingGeos.length > 0) {
-      const mergedMeshGeo = mergeGeometries(buildingGeos, false);
-      const mergedEdgeGeo = mergeGeometries(edgeGeos, false);
-
-      for (const g of buildingGeos) g.dispose();
-      for (const g of edgeGeos) g.dispose();
-
-      if (mergedMeshGeo) {
-        mergedBuildingMesh = new THREE.Mesh(mergedMeshGeo, whiteMaterial);
-        mergedBuildingMesh.castShadow = true;
-        mergedBuildingMesh.receiveShadow = true;
-        mergedBuildingMesh.renderOrder = 0;
-        mergedBuildingMesh.frustumCulled = false;
-        scene.add(mergedBuildingMesh);
+      for (const { b } of limited) {
+        buildExtrudedBuilding(b, buildingGeos, edgeGeos);
       }
-      if (mergedEdgeGeo) {
-        mergedEdgeLines = new THREE.LineSegments(mergedEdgeGeo, edgeMaterial);
-        mergedEdgeLines.renderOrder = 1;
-        mergedEdgeLines.frustumCulled = false;
-        scene.add(mergedEdgeLines);
+
+      disposeMergedBuildings();
+
+      if (buildingGeos.length > 0) {
+        const mergedMeshGeo = mergeGeometries(buildingGeos, false);
+        const mergedEdgeGeo = mergeGeometries(edgeGeos, false);
+
+        if (mergedMeshGeo) {
+          mergedBuildingMesh = new THREE.Mesh(mergedMeshGeo, whiteMaterial);
+          mergedBuildingMesh.castShadow = true;
+          mergedBuildingMesh.receiveShadow = true;
+          mergedBuildingMesh.renderOrder = 0;
+          mergedBuildingMesh.frustumCulled = false;
+          scene.add(mergedBuildingMesh);
+        }
+        if (mergedEdgeGeo) {
+          mergedEdgeLines = new THREE.LineSegments(mergedEdgeGeo, edgeMaterial);
+          mergedEdgeLines.renderOrder = 1;
+          mergedEdgeLines.frustumCulled = false;
+          scene.add(mergedEdgeLines);
+        }
+      }
+
+      selectedBuildingsSignature = selection;
+      // Evict after merging so geometries used by this build stay alive throughout it.
+      while (geometryCache.size > MAX_CACHED_BUILDING_GEOMETRIES) {
+        const oldest = geometryCache.keys().next().value;
+        if (oldest === undefined) break;
+        const entry = geometryCache.get(oldest)!;
+        entry.building.dispose();
+        entry.edges.dispose();
+        geometryCache.delete(oldest);
       }
     }
 
@@ -770,8 +819,11 @@ export function createCartoonBuildingsLayer(
   }
 
   function setSensorPoints(points: SensorPoint[]) {
+    const changed = points.length !== sensorPoints.length || points.some((point, i) =>
+      point.lat !== sensorPoints[i].lat || point.lon !== sensorPoints[i].lon
+    );
     sensorPoints = points;
-    lastViewSignature = "";
+    if (changed) lastViewSignature = "";
   }
 
   function setEnabled(enabled: boolean) {
@@ -866,7 +918,10 @@ export function createCartoonBuildingsLayer(
       .scale(new THREE.Vector3(meterScale, meterScale, meterScale));
     camFocusX = 0;
     camFocusY = 0;
+    if (tileSyncTimer) clearTimeout(tileSyncTimer);
+    tileSyncTimer = null;
     disposeMergedBuildings();
+    clearGeometryCache();
     trunkInstanced.count = 0;
     canopyInstanced.count = 0;
     decodedBuildings.length = 0;
@@ -883,6 +938,10 @@ export function createCartoonBuildingsLayer(
     renderingMode: "3d",
     syncBuildings,
     setSensorPoints,
+    setCoverageCenter(center) {
+      coverageCenter = center;
+      sensorPoints = [];
+    },
     setEnabled,
     setOrigin,
     setSunState,
@@ -920,7 +979,11 @@ export function createCartoonBuildingsLayer(
 
     onRemove() {
       mapRef = null;
+      originVersion += 1;
+      if (tileSyncTimer) clearTimeout(tileSyncTimer);
+      tileSyncTimer = null;
       disposeMergedBuildings();
+      clearGeometryCache();
       whiteMaterial.dispose();
       edgeMaterial.dispose();
       trunkGeo.dispose();
