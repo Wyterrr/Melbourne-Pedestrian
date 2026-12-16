@@ -28,6 +28,8 @@ import {
   WeeklyHeatmapChart,
 } from "@/components/AnalyticsCharts";
 import CitySwitcher from "@/components/CitySwitcher";
+import { clampToCity } from "@/lib/city-map-geometry";
+import { cityMapStyle, addCityBoundary, switchCityBoundary, showPlanetOverview } from "@/lib/city-map-limits";
 import { createCartoonBuildingsLayer } from "@/lib/cartoon-buildings-layer";
 import { getCityConfig, resolveCityId, DEFAULT_CITY_ID, type CityId } from "@/lib/cities";
 import { applyMapTheme, MONOCHROME_3D_STYLE } from "@/lib/map-style";
@@ -471,6 +473,7 @@ export default function MelbourneAnalyticsMap() {
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<maplibregl.Map | null>(null);
   const initialCityViewRef = useRef(cityCfg.view);
+  const cityBoundaryCenterRef = useRef(cityCfg.view.center);
   const cityFocusCenterRef = useRef<[number, number]>(cityCfg.view.center);
   const needsCityCenterRef = useRef<CityId | null>(selectedCity);
   const buildingsLayerRef = useRef<ReturnType<
@@ -621,13 +624,17 @@ export default function MelbourneAnalyticsMap() {
     const initialView = initialCityViewRef.current;
     const map = new maplibregl.Map({
       container: mapContainerRef.current,
-      style: MONOCHROME_3D_STYLE,
+      style: cityMapStyle(initialView.center),
+      renderWorldCopies: false,
+      transformCameraUpdate: ({ center }) => ({
+        center: maplibregl.LngLat.convert(clampToCity(cityBoundaryCenterRef.current, [center.lng, center.lat])),
+      }),
       center: initialView.center,
       zoom: initialView.zoom,
       pitch: initialView.pitch,
       bearing: initialView.bearing,
       maxPitch: 60,
-      minZoom: 12.5,
+      minZoom: 9.5,
       maxZoom: 18.5,
     });
 
@@ -869,6 +876,7 @@ export default function MelbourneAnalyticsMap() {
       map.on("mouseleave", "analytics-direction-arrows", hideHoverPopup);
       map.on("click", "analytics-direction-arrows", handlePinClick);
 
+      addCityBoundary(map, initialView.center);
       setMapReady(true);
     });
 
@@ -986,17 +994,33 @@ export default function MelbourneAnalyticsMap() {
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapReady) return;
-    applyMapTheme(map, analyticsSun);
-    buildingsLayerRef.current?.setSunState(analyticsSun);
-    if (typeof map.setSky === "function") {
-      map.setSky({
-        "sky-color": analyticsSun.skyColorHex,
-        "horizon-color": analyticsSun.horizonColorHex,
-        "fog-color": analyticsSun.fogColorHex,
-        "sky-horizon-blend": 0.85,
-      });
-    }
-    map.triggerRepaint();
+    const syncAtmosphere = () => {
+      // Fast Refresh can preserve mapReady while a new map is still loading.
+      if (mapRef.current !== map || !map.isStyleLoaded()) return;
+      map.off("style.load", syncAtmosphere);
+      map.off("idle", syncAtmosphere);
+
+      applyMapTheme(map, analyticsSun);
+      buildingsLayerRef.current?.setSunState(analyticsSun);
+      if (typeof map.setSky === "function") {
+        map.setSky({
+          "sky-color": analyticsSun.skyColorHex,
+          "horizon-color": analyticsSun.horizonColorHex,
+          "fog-color": analyticsSun.fogColorHex,
+          "sky-horizon-blend": 0.85,
+        });
+      }
+      map.triggerRepaint();
+    };
+
+    map.on("style.load", syncAtmosphere);
+    map.on("idle", syncAtmosphere);
+    syncAtmosphere();
+
+    return () => {
+      map.off("style.load", syncAtmosphere);
+      map.off("idle", syncAtmosphere);
+    };
   }, [mapReady, analyticsSun]);
 
   // Toggle clickable pins & directional arrows visibility
@@ -1024,17 +1048,19 @@ export default function MelbourneAnalyticsMap() {
     if (!mapReady || !mapRef.current) return;
     if (prevCityRef.current === selectedCity) return;
     prevCityRef.current = selectedCity;
+    cityBoundaryCenterRef.current = cityCfg.view.center;
+    switchCityBoundary(mapRef.current, cityCfg.view.center);
+    buildingsLayerRef.current?.setCoverageCenter(cityCfg.view.center);
     needsCityCenterRef.current = selectedCity;
     cityFocusCenterRef.current = cityCfg.view.center;
 
     buildingsLayerRef.current?.setOrigin(cityCfg.view.center);
 
-    mapRef.current.flyTo({
+    mapRef.current.jumpTo({
       center: cityCfg.view.center,
       zoom: cityCfg.view.zoom,
       pitch: cityCfg.view.pitch,
       bearing: cityCfg.view.bearing,
-      duration: 950,
     });
   }, [selectedCity, cityCfg, mapReady]);
 
@@ -1105,6 +1131,14 @@ export default function MelbourneAnalyticsMap() {
     <div className="relative h-screen w-screen overflow-hidden bg-[#f4f4f5] select-none">
       {/* Base Map + Heatmap Layers + 3D Cartoon Buildings */}
       <div ref={mapContainerRef} className="h-full w-full" />
+      <div className="pointer-events-none absolute bottom-20 left-4 z-10 rounded-lg bg-white/95 px-3 py-2 text-[10px] text-slate-700 shadow-sm">
+        <p className="font-semibold">{cityCfg.name} · rayon de 10 km</p>
+            <button type="button" className="pointer-events-auto my-1 rounded border border-sky-200 bg-sky-50 px-2 py-1 font-semibold text-sky-800 hover:bg-sky-100" onClick={() => showPlanetOverview(mapRef.current, cityCfg.view.center, cityCfg.view.bearing)}>
+              Vue planète
+            </button>
+
+        <p><span className="mr-1 text-sky-500">━</span> Bord du fragment · espace au-delà</p>
+      </div>
 
       {/* Top-Left Analytical Mode & Heatmap Legend Card */}
       <aside className="pointer-events-auto absolute top-4 left-4 z-10 w-[304px] max-w-[calc(100vw-2rem)] rounded-xl border-2 border-zinc-900/85 bg-white/95 p-3 shadow-[0_8px_24px_rgba(0,0,0,0.08)] backdrop-blur-md">
