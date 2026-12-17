@@ -12,9 +12,16 @@ import { cityMapStyle, addCityBoundary, switchCityBoundary, showPlanetOverview }
 import { createCartoonBuildingsLayer } from "@/lib/cartoon-buildings-layer";
 import { cachedFetchJson, scheduleIdlePrefetch } from "@/lib/client-api-cache";
 import { CITY_ORDER, getCityConfig, resolveCityId, DEFAULT_CITY_ID, type CityId } from "@/lib/cities";
-import { applyMapTheme } from "@/lib/map-style";
+import {
+  applyGroundMode,
+  applyMapTheme,
+  loadSavedGroundMode,
+  saveGroundMode,
+  type GroundMode,
+} from "@/lib/map-style";
 import { createPedestrianStickmenLayer } from "@/lib/pedestrian-stickmen-layer";
 import {
+  getRecommendedStickmanPercent,
   loadSavedQualityMode,
   saveQualityMode,
   type QualityMode,
@@ -299,6 +306,7 @@ export default function MelbournePedestrianMap() {
 
   // Options controls
   const [is3DEnabled, setIs3DEnabled] = useState<boolean>(true);
+  const [groundMode, setGroundMode] = useState<GroundMode>("plan");
   const [qualityMode, setQualityMode] = useState<QualityMode>("auto");
   const [activeModes, setActiveModes] = useState<ActiveModes>({
     sensors: true,
@@ -888,8 +896,13 @@ export default function MelbournePedestrianMap() {
 
       const savedQuality = loadSavedQualityMode();
       setQualityMode(savedQuality);
+      setPeopleDensityPercent(getRecommendedStickmanPercent(savedQuality));
       buildingsLayer.setQualityMode(savedQuality);
       stickmenLayer.setQualityMode(savedQuality);
+
+      const savedGround = loadSavedGroundMode();
+      setGroundMode(savedGround);
+      applyGroundMode(map, savedGround, solarPosition);
 
       // Sensor markers & halos
       map.addSource("pedestrian-sensors", {
@@ -1077,6 +1090,7 @@ export default function MelbournePedestrianMap() {
 
       const isNight = solarPosition.phase === "night";
       applyMapTheme(map, solarPosition);
+      applyGroundMode(map, groundMode, solarPosition);
 
       if (buildingsLayerRef.current) {
         buildingsLayerRef.current.setSunState(is3DEnabled ? solarPosition : null);
@@ -1112,7 +1126,7 @@ export default function MelbournePedestrianMap() {
     return () => {
       map.off("idle", syncAtmosphere);
     };
-  }, [mapReady, is3DEnabled, solarPosition]);
+  }, [mapReady, is3DEnabled, solarPosition, groundMode]);
 
   // Handle 3D ON/OFF toggle
   useEffect(() => {
@@ -1494,10 +1508,19 @@ export default function MelbournePedestrianMap() {
       <OptionsPanel
         is3DEnabled={is3DEnabled}
         onToggle3D={() => setIs3DEnabled((v) => !v)}
+        groundMode={groundMode}
+        onGroundModeChange={(nextGround) => {
+          setGroundMode(nextGround);
+          saveGroundMode(nextGround);
+          if (mapRef.current && mapRef.current.isStyleLoaded()) {
+            applyGroundMode(mapRef.current, nextGround, solarPosition);
+          }
+        }}
         qualityMode={qualityMode}
         onQualityModeChange={(nextMode) => {
           setQualityMode(nextMode);
           saveQualityMode(nextMode);
+          setPeopleDensityPercent(getRecommendedStickmanPercent(nextMode));
           buildingsLayerRef.current?.setQualityMode(nextMode);
           stickmenLayerRef.current?.setQualityMode(nextMode);
         }}

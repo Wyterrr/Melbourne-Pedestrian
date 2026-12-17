@@ -71,7 +71,7 @@ if [[ ! -f "$MANIFEST" ]]; then
 fi
 
 run_psql() {
-  if [[ -n "${DATABASE_URL:-}" ]]; then
+  if [[ -n "${DATABASE_URL:-}" ]] && command -v psql >/dev/null 2>&1; then
     psql -q -v ON_ERROR_STOP=1 "$DATABASE_URL" "$@"
   else
     docker compose exec -T db psql -q -v ON_ERROR_STOP=1 -U "$PG_USER" -d "$PG_DB" "$@"

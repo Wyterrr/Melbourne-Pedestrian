@@ -14,7 +14,7 @@ cd "$ROOT_DIR"
 
 SKIP_MELBOURNE="false"
 SKIP_FR="false"
-ETL_DAYS="30"
+ETL_DAYS="all"
 
 usage() {
   cat <<'EOF'
@@ -23,7 +23,7 @@ Usage: bash scripts/init.sh [options]
 Options:
   --skip-melbourne   Ne télécharge/importe pas les archives CSV de Melbourne (init rapide)
   --skip-fr          N'exécute pas l'ETL pour Lyon et Toulouse
-  --etl-days <N>     Nombre de jours à charger pour Lyon & Toulouse (défaut: 30)
+  --etl-days <N|all> Nombre de jours à charger pour Lyon & Toulouse, ou "all" pour tout l'historique (défaut: all)
   -h, --help         Affiche cette aide
 EOF
 }
@@ -137,8 +137,13 @@ fi
 
 # 7. Datasets France (Lyon & Toulouse via Schéma national des mobilités)
 if [[ "$SKIP_FR" == "false" ]]; then
-  echo "[france] Extraction et chargement ETL (Lyon & Toulouse, ${ETL_DAYS} jours)..."
-  bash scripts/etl/run-daily-etl.sh --city all --days "$ETL_DAYS"
+  if [[ "$ETL_DAYS" == "all" ]]; then
+    echo "[france] Extraction et chargement complet de tout l'historique (Lyon & Toulouse)..."
+    bash scripts/etl/backfill-fr.sh --city all
+  else
+    echo "[france] Extraction et chargement ETL (Lyon & Toulouse, ${ETL_DAYS} jours)..."
+    bash scripts/etl/run-daily-etl.sh --city all --days "$ETL_DAYS"
+  fi
 else
   echo "[france] Ignoré (--skip-fr)"
 fi

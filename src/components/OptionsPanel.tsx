@@ -1,12 +1,15 @@
 "use client";
 
-import { Box, Check, Flame, Footprints, Gauge, Radio } from "lucide-react";
+import { Box, Check, Flame, Footprints, Gauge, Globe, Radio } from "lucide-react";
+import type { GroundMode } from "@/lib/map-style";
 import type { QualityMode } from "@/lib/quality-settings";
 import type { ActiveModes, VisualizationMode } from "@/types/pedestrian";
 
 interface OptionsPanelProps {
   is3DEnabled: boolean;
   onToggle3D: () => void;
+  groundMode?: GroundMode;
+  onGroundModeChange?: (mode: GroundMode) => void;
   qualityMode?: QualityMode;
   onQualityModeChange?: (mode: QualityMode) => void;
   activeModes: ActiveModes;
@@ -50,9 +53,16 @@ const QUALITY_OPTIONS: { id: QualityMode; label: string }[] = [
   { id: "eco", label: "Éco" },
 ];
 
+const GROUND_OPTIONS: { id: GroundMode; label: string }[] = [
+  { id: "plan", label: "Plan" },
+  { id: "satellite", label: "Satellite" },
+];
+
 export default function OptionsPanel({
   is3DEnabled,
   onToggle3D,
+  groundMode = "plan",
+  onGroundModeChange,
   qualityMode = "auto",
   onQualityModeChange,
   activeModes,
@@ -99,6 +109,39 @@ export default function OptionsPanel({
           />
         </button>
       </div>
+
+      {/* Ground Texture Mode (Plan / Satellite) */}
+      {onGroundModeChange && (
+        <div className="mt-2 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 text-[11px] font-medium text-zinc-600">
+            <Globe className="h-3 w-3 text-zinc-500" />
+            <span>Sol</span>
+          </div>
+          <div
+            className="grid grid-cols-2 gap-0.5 rounded-md border border-zinc-200 bg-zinc-100 p-0.5"
+            role="group"
+            aria-label="Style du sol"
+          >
+            {GROUND_OPTIONS.map((opt) => {
+              const selected = groundMode === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => onGroundModeChange(opt.id)}
+                  className={`rounded px-2 py-0.5 text-[10px] font-semibold transition cursor-pointer ${
+                    selected
+                      ? "bg-zinc-900 text-white shadow-xs"
+                      : "text-zinc-600 hover:text-zinc-900"
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {/* 3D Quality Selector */}
       {is3DEnabled && onQualityModeChange && (
