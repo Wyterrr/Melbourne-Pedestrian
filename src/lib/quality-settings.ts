@@ -31,10 +31,15 @@ export const QUALITY_PRESETS: Record<"high" | "eco", ResolvedQualityConfig> = {
     shadowsEnabled: true,
     enableEdges: false,
     enablePenthouses: false,
-    maxPedestriansScale: 0.55,
+    maxPedestriansScale: 0.5,
     pedestrianTargetFps: 30,
   },
 };
+
+export function getRecommendedStickmanPercent(mode: QualityMode): number {
+  const cfg = resolveInitialQualityConfig(mode);
+  return Math.round(cfg.maxPedestriansScale * 100);
+}
 
 export function resolveInitialQualityConfig(
   mode: QualityMode
@@ -55,6 +60,7 @@ export function resolveInitialQualityConfig(
   return {
     ...QUALITY_PRESETS.high,
     shadowMapSize: lowCores || highDpr ? 1024 : 2048,
+    maxPedestriansScale: lowCores || highDpr ? 0.5 : 1.0,
   };
 }
 

@@ -33,7 +33,14 @@ import { cityMapStyle, addCityBoundary, switchCityBoundary, showPlanetOverview }
 import { createCartoonBuildingsLayer } from "@/lib/cartoon-buildings-layer";
 import { cachedFetchJson, scheduleIdlePrefetch } from "@/lib/client-api-cache";
 import { getCityConfig, resolveCityId, DEFAULT_CITY_ID, type CityId } from "@/lib/cities";
-import { applyMapTheme, MONOCHROME_3D_STYLE } from "@/lib/map-style";
+import {
+  applyGroundMode,
+  applyMapTheme,
+  loadSavedGroundMode,
+  MONOCHROME_3D_STYLE,
+  saveGroundMode,
+  type GroundMode,
+} from "@/lib/map-style";
 import { loadSavedQualityMode } from "@/lib/quality-settings";
 import { getSensorCategoryMeta } from "@/lib/sensor-category";
 import { computeSolarPosition } from "@/lib/solar";
@@ -494,6 +501,7 @@ export default function MelbourneAnalyticsMap() {
   const [loadingMap, setLoadingMap] = useState<boolean>(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [mapReady, setMapReady] = useState<boolean>(false);
+  const [groundMode, setGroundMode] = useState<GroundMode>("plan");
 
   const [selectedSensorId, setSelectedSensorId] = useState<number | null>(null);
   const [sensorDetail, setSensorDetail] =
@@ -748,6 +756,10 @@ export default function MelbourneAnalyticsMap() {
       buildingsLayer.setQualityMode(loadSavedQualityMode());
       buildingsLayerRef.current = buildingsLayer;
       map.addLayer(buildingsLayer);
+
+      const savedGround = loadSavedGroundMode();
+      setGroundMode(savedGround);
+      applyGroundMode(map, savedGround, analyticsSun);
 
       const scheduleSync = () => {
         if (syncTimer) clearTimeout(syncTimer);
@@ -1015,6 +1027,7 @@ export default function MelbourneAnalyticsMap() {
       map.off("idle", syncAtmosphere);
 
       applyMapTheme(map, analyticsSun);
+      applyGroundMode(map, groundMode, analyticsSun);
       buildingsLayerRef.current?.setSunState(analyticsSun);
       if (typeof map.setSky === "function") {
         map.setSky({
@@ -1035,7 +1048,7 @@ export default function MelbourneAnalyticsMap() {
       map.off("style.load", syncAtmosphere);
       map.off("idle", syncAtmosphere);
     };
-  }, [mapReady, analyticsSun]);
+  }, [mapReady, analyticsSun, groundMode]);
 
   // Toggle clickable pins & directional arrows visibility
   useEffect(() => {
@@ -1147,9 +1160,29 @@ export default function MelbourneAnalyticsMap() {
       <div ref={mapContainerRef} className="h-full w-full" />
       <div className="pointer-events-none absolute bottom-20 left-4 z-10 rounded-lg bg-white/95 px-3 py-2 text-[10px] text-slate-700 shadow-sm">
         <p className="font-semibold">{cityCfg.name} · rayon de 10 km</p>
-            <button type="button" className="pointer-events-auto my-1 rounded border border-sky-200 bg-sky-50 px-2 py-1 font-semibold text-sky-800 hover:bg-sky-100" onClick={() => showPlanetOverview(mapRef.current, cityCfg.view.center, cityCfg.view.bearing)}>
-              Vue planète
-            </button>
+        <div className="my-1 flex items-center gap-1.5">
+          <button type="button" className="pointer-events-auto rounded border border-sky-200 bg-sky-50 px-2 py-1 font-semibold text-sky-800 hover:bg-sky-100 cursor-pointer" onClick={() => showPlanetOverview(mapRef.current, cityCfg.view.center, cityCfg.view.bearing)}>
+            Vue planète
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              const next: GroundMode = groundMode === "plan" ? "satellite" : "plan";
+              setGroundMode(next);
+              saveGroundMode(next);
+              if (mapRef.current && mapRef.current.isStyleLoaded()) {
+                applyGroundMode(mapRef.current, next, analyticsSun);
+              }
+            }}
+            className={`pointer-events-auto rounded border px-2 py-1 font-semibold transition cursor-pointer ${
+              groundMode === "satellite"
+                ? "border-zinc-900 bg-zinc-900 text-white"
+                : "border-zinc-300 bg-zinc-100 text-zinc-700 hover:bg-zinc-200"
+            }`}
+          >
+            {groundMode === "satellite" ? "Sol : Satellite" : "Sol : Plan"}
+          </button>
+        </div>
 
         <p><span className="mr-1 text-sky-500">━</span> Bord du fragment · espace au-delà</p>
       </div>

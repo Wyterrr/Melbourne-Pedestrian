@@ -157,6 +157,86 @@ export function applyMapTheme(
   }
 }
 
+export type GroundMode = "plan" | "satellite";
+
+const GROUND_MODE_STORAGE_KEY = "melbourne-ground-mode";
+
+const VECTOR_GROUND_LAYER_IDS = [
+  "park",
+  "landcover-green",
+  "landuse-green",
+  "landuse-civic",
+  "water",
+  "waterway",
+  "road-casing-minor",
+  "road-casing-major",
+  "pedestrian-paving",
+  "road-fill-minor",
+  "road-fill-major",
+  "rail-tracks",
+  "tram-tracks",
+  "bridge-casing",
+  "bridge-fill",
+  "building-footprints",
+] as const;
+
+export function loadSavedGroundMode(): GroundMode {
+  if (typeof window === "undefined") return "plan";
+  try {
+    const raw = window.localStorage.getItem(GROUND_MODE_STORAGE_KEY);
+    if (raw === "plan" || raw === "satellite") return raw;
+  } catch {
+    // Ignore storage access restrictions
+  }
+  return "plan";
+}
+
+export function saveGroundMode(mode: GroundMode): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(GROUND_MODE_STORAGE_KEY, mode);
+  } catch {
+    // Ignore storage access restrictions
+  }
+}
+
+export function applyGroundMode(
+  map: maplibregl.Map,
+  groundMode: GroundMode,
+  sunOrNight: SolarPosition | boolean = false
+): void {
+  const isSatellite = groundMode === "satellite";
+  const nightFactor =
+    typeof sunOrNight === "boolean"
+      ? sunOrNight
+        ? 1
+        : 0
+      : sunOrNight.nightFactor;
+
+  if (map.getLayer("satellite-ground")) {
+    map.setLayoutProperty(
+      "satellite-ground",
+      "visibility",
+      isSatellite ? "visible" : "none"
+    );
+    if (isSatellite) {
+      // Dim satellite imagery at night so lit buildings and street glow remain legible.
+      map.setPaintProperty(
+        "satellite-ground",
+        "raster-brightness-max",
+        Math.max(0.38, 1 - nightFactor * 0.58)
+      );
+    }
+  }
+
+  const vectorVis = isSatellite ? "none" : "visible";
+  for (const layerId of VECTOR_GROUND_LAYER_IDS) {
+    if (map.getLayer(layerId)) {
+      map.setLayoutProperty(layerId, "visibility", vectorVis);
+    }
+  }
+}
+
 export const MONOCHROME_3D_STYLE: StyleSpecification = {
   version: 8,
   name: "Melbourne Bien'ici 3D Architectural",
@@ -164,6 +244,15 @@ export const MONOCHROME_3D_STYLE: StyleSpecification = {
     openmaptiles: {
       type: "vector",
       url: "https://tiles.openfreemap.org/planet",
+    },
+    satellite: {
+      type: "raster",
+      tiles: [
+        "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+      ],
+      tileSize: 256,
+      maxzoom: 19,
+      attribution: "Esri, Maxar, Earthstar Geographics",
     },
   },
   glyphs: "https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf",
@@ -173,6 +262,20 @@ export const MONOCHROME_3D_STYLE: StyleSpecification = {
       type: "background",
       paint: {
         "background-color": "#eceae3",
+      },
+    },
+    {
+      id: "satellite-ground",
+      type: "raster",
+      source: "satellite",
+      layout: {
+        visibility: "none",
+      },
+      paint: {
+        "raster-opacity": 1,
+        "raster-saturation": -0.06,
+        "raster-contrast": 0.06,
+        "raster-brightness-max": 1,
       },
     },
     {

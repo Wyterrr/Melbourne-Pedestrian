@@ -254,7 +254,6 @@ export function createPedestrianStickmenLayer(
   const reusableSample: PathSample = { x: 0, y: 0, cosH: 1, sinH: 0, nx: 0, ny: 1 };
 
   const initialQuality = resolveInitialQualityConfig(loadSavedQualityMode());
-  let qualityDensityScale = initialQuality.maxPedestriansScale;
   let targetFps = initialQuality.pedestrianTargetFps;
   let repaintTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -502,7 +501,7 @@ totalEmissiveRadiance += diffuseColor.rgb * (0.28 * uNightFactor);`
               speed: prev.speed,
               lateralOffset: prev.lateralOffset + (prev.lateralOffset >= 0 ? -0.68 : 0.68),
               phaseOffset: prev.phaseOffset + 0.9,
-              baseScale: 0.92 + hash01(seed + 13) * 0.14,
+              baseScale: 1.25 + hash01(seed + 13) * 0.18,
               segHint: prev.segHint,
               activationThreshold: prev.activationThreshold,
               fade: 1,
@@ -527,7 +526,7 @@ totalEmissiveRadiance += diffuseColor.rgb * (0.28 * uNightFactor);`
           speed: 1.35 + hash01(seed + 5) * 0.8,
           lateralOffset,
           phaseOffset: hash01(seed + 11) * Math.PI * 2,
-          baseScale: 0.92 + hash01(seed + 13) * 0.14,
+          baseScale: 1.25 + hash01(seed + 13) * 0.18,
           segHint: 0,
           activationThreshold: hash01(seed + 97),
           fade: 1,
@@ -553,7 +552,7 @@ totalEmissiveRadiance += diffuseColor.rgb * (0.28 * uNightFactor);`
     const zoom = map.getZoom();
     viewVisibleByZoom = zoom >= 13.3;
     zoomScaleMultiplier =
-      zoom >= 16.8 ? 1.0 : Math.min(1.85, 1.0 + (16.8 - zoom) * 0.3);
+      zoom >= 16.8 ? 1.0 : Math.min(2.35, 1.0 + (16.8 - zoom) * 0.35);
     const center = map.getCenter();
     const [vx, vy] = lngLatToMeters(center.lng, center.lat);
     viewX = vx;
@@ -634,7 +633,6 @@ totalEmissiveRadiance += diffuseColor.rgb * (0.28 * uNightFactor);`
 
   function setQualityMode(mode: QualityMode) {
     const cfg = resolveInitialQualityConfig(mode);
-    qualityDensityScale = cfg.maxPedestriansScale;
     targetFps = cfg.pedestrianTargetFps;
   }
 
@@ -684,7 +682,7 @@ totalEmissiveRadiance += diffuseColor.rgb * (0.28 * uNightFactor);`
         const a = agents[i];
         const totalLen = Math.max(10, a.path.totalLengthMeters);
 
-        const wantActive = a.activationThreshold <= targetActiveRatio * qualityDensityScale;
+        const wantActive = a.activationThreshold <= targetActiveRatio;
         a.fade += ((wantActive ? 1 : 0) - a.fade) * Math.min(1, dt * 7);
 
         a.distAlong += a.dir * a.speed * dt;
