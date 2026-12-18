@@ -74,7 +74,7 @@ export default function OptionsPanel({
   const renderedPeople = Math.round(totalCount * (peopleDensityPercent / 100));
 
   return (
-    <section className="pointer-events-auto absolute top-4 right-4 z-10 w-[275px] rounded-xl border-2 border-zinc-900/85 bg-white/95 p-3.5 shadow-[0_8px_24px_rgba(0,0,0,0.08)] backdrop-blur-md">
+    <section data-onboarding="visualization" className="pointer-events-auto absolute top-4 right-4 z-10 w-[275px] rounded-xl border-2 border-zinc-900/85 bg-white/95 p-3.5 shadow-[0_8px_24px_rgba(0,0,0,0.08)] backdrop-blur-md">
       <div className="flex items-center justify-between border-b border-zinc-200 pb-2">
         <h2 className="text-xs font-bold tracking-wider text-zinc-900 uppercase">
           Options

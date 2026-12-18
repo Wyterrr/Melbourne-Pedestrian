@@ -10,6 +10,7 @@ Ce dépôt permet d'explorer, agréger et visualiser les flux piétons mesurés 
 - **Carte 3D interactive** (`/`) : bâtiments extrudés, stickmen animés par flux réel, position solaire astronomique réelle avec ombres portées et bascule automatique en **thème sombre la nuit**.
 - **Carte analytique** (`/analytics`) : heatmap, séries temporelles, classements des capteurs et comparaison par typologie.
 - **Multi-villes** : sélecteur intégré pour basculer entre **Melbourne** (données historiques depuis 2009), **Lyon** et **Toulouse**.
+- **Tutoriel facultatif** : une invitation discrète à la première visite de chaque page propose une visite guidée de ses outils (carte 3D, carte analytique ou rapport), avec le choix de la lancer ou de passer. L’invitation ne s’affiche qu’une fois par page dans le navigateur, même si vous changez de ville. Le bouton **Tuto**, dans la navigation du bas, permet de relancer le guide à tout moment ; chaque étape peut être quittée avec **Quitter le tuto** ou **Échap**.
 
 ---
 

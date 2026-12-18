@@ -154,7 +154,7 @@ export default function DataControlPanel({
   );
 
   return (
-    <header className="pointer-events-auto absolute top-4 left-4 z-10 w-[352px] max-w-[calc(100vw-2rem)] rounded-xl border-2 border-zinc-900/85 bg-white/95 p-3.5 shadow-[0_8px_24px_rgba(0,0,0,0.08)] backdrop-blur-md">
+    <header data-onboarding="timeline" className="pointer-events-auto absolute top-4 left-4 z-10 w-[352px] max-w-[calc(100vw-2rem)] rounded-xl border-2 border-zinc-900/85 bg-white/95 p-3.5 shadow-[0_8px_24px_rgba(0,0,0,0.08)] backdrop-blur-md">
       {/* Title & live metrics */}
       <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-2">

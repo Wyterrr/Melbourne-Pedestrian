@@ -44,6 +44,7 @@ export default function CitySwitcher({
 
   return (
     <div
+      data-onboarding="city"
       className="flex items-center gap-1 rounded-lg border border-zinc-200 bg-zinc-100/80 p-0.5"
       role="group"
       aria-label="Sélection de la ville"

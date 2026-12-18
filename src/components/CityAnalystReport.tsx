@@ -564,7 +564,7 @@ export default function CityAnalystReport() {
             })}
           </nav>
 
-          <div className="flex items-center gap-2">
+          <div data-onboarding="report-export" className="flex items-center gap-2">
             {loading && <Loader2 className="h-4 w-4 animate-spin text-zinc-500" />}
             <button
               type="button"
@@ -617,7 +617,7 @@ export default function CityAnalystReport() {
               id="sec-synthese"
               className="report-section rounded-2xl border border-zinc-200 bg-white p-5 shadow-xs sm:p-6"
             >
-              <div className="flex flex-wrap items-start justify-between gap-4 border-b border-zinc-200 pb-4">
+              <div data-onboarding="report-summary" className="flex flex-wrap items-start justify-between gap-4 border-b border-zinc-200 pb-4">
                 <div>
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="rounded-md bg-zinc-900 px-2 py-0.5 text-[10px] font-bold tracking-wider text-white uppercase">
@@ -926,7 +926,7 @@ export default function CityAnalystReport() {
               <TakeawayStrip text={report.brief.takeaways.spatial} />
 
               <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
-                <div className="lg:col-span-7">
+                <div data-onboarding="report-map" className="lg:col-span-7">
                   <ReportMap2D
                     key={selectedCity}
                     city={selectedCity}
@@ -1523,7 +1523,7 @@ export default function CityAnalystReport() {
               id="sec-registre"
               className="report-section rounded-2xl border border-zinc-200 bg-white p-4 shadow-xs sm:p-5"
             >
-              <div className="flex flex-wrap items-center justify-between gap-3">
+              <div data-onboarding="report-registry" className="flex flex-wrap items-center justify-between gap-3">
                 <div>
                   <span className="font-mono text-[11px] font-bold text-zinc-400">
                     SECTION 04
@@ -1814,7 +1814,7 @@ export default function CityAnalystReport() {
               </div>
 
               {/* Transparent 4-Pillar Data Confidence Meter */}
-              <div className="report-card mt-4 rounded-xl border border-zinc-200 bg-zinc-50/70 p-4">
+              <div data-onboarding="report-quality" className="report-card mt-4 rounded-xl border border-zinc-200 bg-zinc-50/70 p-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
                     <ShieldCheck className="h-4 w-4 text-zinc-800" />

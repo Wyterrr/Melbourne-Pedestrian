@@ -1540,7 +1540,7 @@ export default function MelbournePedestrianMap() {
       />
 
       {/* Bottom-Left Dynamic Legend Card */}
-        <aside className="pointer-events-auto absolute bottom-4 left-4 z-10 flex flex-col gap-2 rounded-xl border-2 border-zinc-900/85 bg-white/95 px-3.5 py-2.5 shadow-[0_8px_24px_rgba(0,0,0,0.08)] backdrop-blur-md">
+        <aside data-onboarding="sensor-legend" className="pointer-events-auto absolute bottom-4 left-4 z-10 flex flex-col gap-2 rounded-xl border-2 border-zinc-900/85 bg-white/95 px-3.5 py-2.5 shadow-[0_8px_24px_rgba(0,0,0,0.08)] backdrop-blur-md">
           <div className="text-[10px] text-slate-700">
             <p className="font-semibold">{cityCfg.name} · rayon de 10 km</p>
             <button type="button" className="pointer-events-auto my-1 rounded border border-sky-200 bg-sky-50 px-2 py-1 font-semibold text-sky-800 hover:bg-sky-100" onClick={() => showPlanetOverview(mapRef.current, cityCfg.view.center, cityCfg.view.bearing)}>
@@ -1647,6 +1647,7 @@ export default function MelbournePedestrianMap() {
         {isClient && is3DEnabled && <SolarIndicator solar={solarPosition} />}
         <button
           type="button"
+          data-onboarding="map-camera"
           onClick={handleResetView}
           title={cityCfg.resetTitle}
           className="pointer-events-auto inline-flex items-center gap-1.5 rounded-xl border-2 border-zinc-900/85 bg-white/95 px-3 py-2 text-xs font-semibold text-zinc-900 shadow-[0_8px_24px_rgba(0,0,0,0.08)] backdrop-blur-md transition hover:bg-zinc-900 hover:text-white cursor-pointer"
