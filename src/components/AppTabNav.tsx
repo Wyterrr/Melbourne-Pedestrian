@@ -3,7 +3,7 @@
 import { useSyncExternalStore } from "react";
 import Link from "next/link";
 import { usePathname, useSearchParams } from "next/navigation";
-import { BarChart3, Map } from "lucide-react";
+import { BarChart3, FileText, Map } from "lucide-react";
 import { DEFAULT_CITY_ID, resolveCityId } from "@/lib/cities";
 
 const emptySubscribe = () => () => {};
@@ -11,6 +11,7 @@ const emptySubscribe = () => () => {};
 const TABS = [
   { href: "/", label: "Carte 3D", icon: Map },
   { href: "/analytics", label: "Carte Analytique", icon: BarChart3 },
+  { href: "/report", label: "Rapport", icon: FileText },
 ];
 
 export default function AppTabNav() {
@@ -28,7 +29,7 @@ export default function AppTabNav() {
   return (
     <nav
       aria-label="Navigation principale"
-      className="fixed bottom-4 left-1/2 z-30 flex -translate-x-1/2 items-center gap-1 rounded-xl border-2 border-zinc-900/85 bg-white/94 p-1 shadow-[0_8px_24px_rgba(0,0,0,0.1)] backdrop-blur-md"
+      className="fixed bottom-4 left-1/2 z-30 flex -translate-x-1/2 items-center gap-1 rounded-xl border-2 border-zinc-900/85 bg-white/94 p-1 shadow-[0_8px_24px_rgba(0,0,0,0.1)] backdrop-blur-md print:hidden"
     >
       {TABS.map(({ href, label, icon: Icon }) => {
         const active =

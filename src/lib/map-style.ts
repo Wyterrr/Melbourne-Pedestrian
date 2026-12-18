@@ -724,3 +724,223 @@ export const MONOCHROME_3D_STYLE: StyleSpecification = {
     },
   ],
 };
+
+export const REPORT_2D_STYLE: StyleSpecification = {
+  version: 8,
+  name: "Rapport Data Analyste 2D",
+  sources: {
+    openmaptiles: {
+      type: "vector",
+      url: "https://tiles.openfreemap.org/planet",
+    },
+  },
+  glyphs: "https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf",
+  layers: [
+    {
+      id: "background",
+      type: "background",
+      paint: { "background-color": "#f5f5f3" },
+    },
+    {
+      id: "park",
+      type: "fill",
+      source: "openmaptiles",
+      "source-layer": "park",
+      paint: {
+        "fill-color": "#e2efe0",
+        "fill-outline-color": "#c8dec4",
+      },
+    },
+    {
+      id: "landcover-green",
+      type: "fill",
+      source: "openmaptiles",
+      "source-layer": "landcover",
+      filter: ["in", ["get", "class"], ["literal", ["grass", "wood", "forest"]]],
+      paint: { "fill-color": "#e5f1e3" },
+    },
+    {
+      id: "landuse-green",
+      type: "fill",
+      source: "openmaptiles",
+      "source-layer": "landuse",
+      filter: [
+        "in",
+        ["get", "class"],
+        ["literal", ["park", "cemetery", "stadium", "pitch", "grass", "wood", "forest"]],
+      ],
+      paint: { "fill-color": "#e6f2e4" },
+    },
+    {
+      id: "water",
+      type: "fill",
+      source: "openmaptiles",
+      "source-layer": "water",
+      paint: {
+        "fill-color": "#cbe3f4",
+        "fill-outline-color": "#9dc8e6",
+      },
+    },
+    {
+      id: "waterway",
+      type: "line",
+      source: "openmaptiles",
+      "source-layer": "waterway",
+      paint: { "line-color": "#b4d7ef", "line-width": 1.4 },
+    },
+    {
+      id: "building-2d-footprints",
+      type: "fill",
+      source: "openmaptiles",
+      "source-layer": "building",
+      minzoom: 12.5,
+      paint: {
+        "fill-color": "#eceae4",
+        "fill-outline-color": "#dcd9d0",
+      },
+    },
+    {
+      id: "road-casing-minor",
+      type: "line",
+      source: "openmaptiles",
+      "source-layer": "transportation",
+      filter: ["in", ["get", "class"], ["literal", ["minor", "service", "track"]]],
+      layout: { "line-cap": "round", "line-join": "round" },
+      paint: {
+        "line-color": "#e5e3dc",
+        "line-width": ["interpolate", ["linear"], ["zoom"], 12, 1, 15, 4.5, 17, 10],
+      },
+    },
+    {
+      id: "road-casing-major",
+      type: "line",
+      source: "openmaptiles",
+      "source-layer": "transportation",
+      filter: [
+        "in",
+        ["get", "class"],
+        ["literal", ["primary", "secondary", "tertiary", "trunk", "motorway"]],
+      ],
+      layout: { "line-cap": "round", "line-join": "round" },
+      paint: {
+        "line-color": "#dedbd3",
+        "line-width": ["interpolate", ["linear"], ["zoom"], 12, 2.2, 15, 9, 17, 18],
+      },
+    },
+    {
+      id: "pedestrian-paving",
+      type: "line",
+      source: "openmaptiles",
+      "source-layer": "transportation",
+      filter: [
+        "all",
+        ["in", ["get", "class"], ["literal", ["pedestrian", "path"]]],
+        ["!=", ["coalesce", ["get", "subclass"], ""], "cycleway"],
+        ["!=", ["coalesce", ["get", "indoor"], 0], 1],
+      ],
+      layout: { "line-cap": "round", "line-join": "round" },
+      paint: {
+        "line-color": "#f1ede4",
+        "line-width": ["interpolate", ["linear"], ["zoom"], 12, 0.8, 15, 3.2, 17, 7],
+      },
+    },
+    {
+      id: "road-fill-minor",
+      type: "line",
+      source: "openmaptiles",
+      "source-layer": "transportation",
+      filter: ["in", ["get", "class"], ["literal", ["minor", "service", "track"]]],
+      layout: { "line-cap": "round", "line-join": "round" },
+      paint: {
+        "line-color": "#faf9f6",
+        "line-width": ["interpolate", ["linear"], ["zoom"], 12, 0.6, 15, 3.2, 17, 8],
+      },
+    },
+    {
+      id: "road-fill-major",
+      type: "line",
+      source: "openmaptiles",
+      "source-layer": "transportation",
+      filter: [
+        "in",
+        ["get", "class"],
+        ["literal", ["primary", "secondary", "tertiary", "trunk", "motorway"]],
+      ],
+      layout: { "line-cap": "round", "line-join": "round" },
+      paint: {
+        "line-color": "#ffffff",
+        "line-width": ["interpolate", ["linear"], ["zoom"], 12, 1.4, 15, 7, 17, 14.5],
+      },
+    },
+    {
+      id: "rail-tracks",
+      type: "line",
+      source: "openmaptiles",
+      "source-layer": "transportation",
+      filter: [
+        "any",
+        ["==", ["get", "class"], "rail"],
+        ["==", ["get", "class"], "transit"],
+        ["==", ["get", "subclass"], "tram"],
+      ],
+      paint: {
+        "line-color": "#c9c6be",
+        "line-width": 1,
+        "line-dasharray": [3, 2],
+      },
+    },
+    {
+      id: "water-name-label",
+      type: "symbol",
+      source: "openmaptiles",
+      "source-layer": "water_name",
+      layout: {
+        "text-field": ["upcase", ["coalesce", ["get", "name:en"], ["get", "name"]]],
+        "text-font": ["Noto Sans Bold"],
+        "text-size": 10,
+        "text-letter-spacing": 0.16,
+      },
+      paint: {
+        "text-color": "#4b86ad",
+        "text-halo-color": "#eef7fd",
+        "text-halo-width": 1.4,
+      },
+    },
+    {
+      id: "road-label",
+      type: "symbol",
+      source: "openmaptiles",
+      "source-layer": "transportation_name",
+      minzoom: 14,
+      layout: {
+        "symbol-placement": "line",
+        "text-field": ["coalesce", ["get", "name:en"], ["get", "name"]],
+        "text-font": ["Noto Sans Regular"],
+        "text-size": ["interpolate", ["linear"], ["zoom"], 14, 9.5, 17, 11],
+      },
+      paint: {
+        "text-color": "#64748b",
+        "text-halo-color": "#ffffff",
+        "text-halo-width": 1.6,
+      },
+    },
+    {
+      id: "place-label",
+      type: "symbol",
+      source: "openmaptiles",
+      "source-layer": "place",
+      minzoom: 12,
+      layout: {
+        "text-field": ["upcase", ["coalesce", ["get", "name:en"], ["get", "name"]]],
+        "text-font": ["Noto Sans Bold"],
+        "text-size": 10.5,
+        "text-letter-spacing": 0.1,
+      },
+      paint: {
+        "text-color": "#475569",
+        "text-halo-color": "#ffffff",
+        "text-halo-width": 1.8,
+      },
+    },
+  ],
+};

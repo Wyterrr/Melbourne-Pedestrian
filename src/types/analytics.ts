@@ -81,6 +81,7 @@ export interface HeatmapCell {
   avgCount: number;
   avgDir1: number | null;
   avgDir2: number | null;
+  observed?: boolean;
 }
 
 export interface SensorYearlyPoint {
