@@ -1183,6 +1183,11 @@ export function WeeklyHeatmapChart({ heatmap }: WeeklyHeatmapChartProps) {
     [heatmap]
   );
 
+  const hasUnobserved = useMemo(
+    () => heatmap.some((c) => c.observed === false),
+    [heatmap]
+  );
+
   const cellLookup = useMemo(() => {
     const map = new Map<string, HeatmapCell>();
     for (const c of heatmap) map.set(`${c.isodow}-${c.hour}`, c);
@@ -1202,7 +1207,9 @@ export function WeeklyHeatmapChart({ heatmap }: WeeklyHeatmapChartProps) {
         <div className="flex items-center gap-1.5">
           <span className="truncate font-mono text-[10px] tabular-nums text-zinc-600">
             {hoveredCell
-              ? `${DAY_LABELS[hoveredCell.isodow - 1]} ${formatHour(hoveredCell.hour)} · ${formatNumber(hoveredCell.avgCount)}/h (${peakPct}%)`
+              ? hoveredCell.observed === false
+                ? `${DAY_LABELS[hoveredCell.isodow - 1]} ${formatHour(hoveredCell.hour)} · Non mesuré`
+                : `${DAY_LABELS[hoveredCell.isodow - 1]} ${formatHour(hoveredCell.hour)} · ${formatNumber(hoveredCell.avgCount)}/h (${peakPct}%)`
               : "Survolez une case"}
           </span>
           <button
@@ -1242,9 +1249,15 @@ export function WeeklyHeatmapChart({ heatmap }: WeeklyHeatmapChartProps) {
                     <td className="px-1.5 py-0.5 font-semibold">{dayName}</td>
                     {[0, 6, 9, 12, 15, 18, 21].map((h) => {
                       const c = cellLookup.get(`${isodow}-${h}`);
+                      const isObs = c?.observed !== false;
                       return (
-                        <td key={h} className="px-1.5 py-0.5 text-right">
-                          {formatNumber(c?.avgCount ?? 0)}
+                        <td
+                          key={h}
+                          className={`px-1.5 py-0.5 text-right ${
+                            isObs ? "" : "text-zinc-400"
+                          }`}
+                        >
+                          {isObs ? formatNumber(c?.avgCount ?? 0) : "—"}
                         </td>
                       );
                     })}
@@ -1281,21 +1294,35 @@ export function WeeklyHeatmapChart({ heatmap }: WeeklyHeatmapChartProps) {
                   {dayName}
                 </span>
                 <div className="grid flex-1 grid-cols-24 gap-[1.5px]">
-                  {rowCells.map((cell) => (
-                    <button
-                      key={`${cell.isodow}-${cell.hour}`}
-                      type="button"
-                      onMouseEnter={() => setHoveredCell(cell)}
-                      onFocus={() => setHoveredCell(cell)}
-                      aria-label={`${dayName} ${formatHour(cell.hour)} : ${formatNumber(cell.avgCount)} piétons/h`}
-                      className="h-3.5 cursor-crosshair rounded-[2px] border border-black/5 transition hover:ring-1 hover:ring-zinc-900 focus:ring-1 focus:ring-zinc-900 focus:outline-none"
-                      style={{
-                        backgroundColor: heatmapWarmColor(
-                          cell.avgCount / maxCount
-                        ),
-                      }}
-                    />
-                  ))}
+                  {rowCells.map((cell) => {
+                    const isObserved = cell.observed !== false;
+                    return (
+                      <button
+                        key={`${cell.isodow}-${cell.hour}`}
+                        type="button"
+                        onMouseEnter={() => setHoveredCell(cell)}
+                        onFocus={() => setHoveredCell(cell)}
+                        aria-label={
+                          isObserved
+                            ? `${dayName} ${formatHour(cell.hour)} : ${formatNumber(cell.avgCount)} piétons/h`
+                            : `${dayName} ${formatHour(cell.hour)} : non mesuré`
+                        }
+                        className="h-3.5 cursor-crosshair rounded-[2px] border border-black/5 transition hover:ring-1 hover:ring-zinc-900 focus:ring-1 focus:ring-zinc-900 focus:outline-none"
+                        style={
+                          isObserved
+                            ? {
+                                backgroundColor: heatmapWarmColor(
+                                  cell.avgCount / maxCount
+                                ),
+                              }
+                            : {
+                                backgroundImage:
+                                  "repeating-linear-gradient(45deg, #f4f4f5, #f4f4f5 3px, #e4e4e7 3px, #e4e4e7 6px)",
+                              }
+                        }
+                      />
+                    );
+                  })}
                 </div>
               </div>
             );
@@ -1316,6 +1343,18 @@ export function WeeklyHeatmapChart({ heatmap }: WeeklyHeatmapChartProps) {
                 : "0"}
             </span>
             <div className="flex items-center gap-1">
+              {hasUnobserved && (
+                <span className="mr-1.5 inline-flex items-center gap-1 text-zinc-500">
+                  <span
+                    className="h-2 w-2.5 rounded-xs border border-zinc-300"
+                    style={{
+                      backgroundImage:
+                        "repeating-linear-gradient(45deg, #f4f4f5, #f4f4f5 2px, #d4d4d8 2px, #d4d4d8 4px)",
+                    }}
+                  />
+                  Non mesuré
+                </span>
+              )}
               <span className="h-2 w-2.5 rounded-xs border border-zinc-200 bg-[#faf8f5]" />
               <span className="h-2 w-2.5 rounded-xs bg-[#fcd34d]" />
               <span className="h-2 w-2.5 rounded-xs bg-[#f97316]" />
@@ -1562,9 +1601,13 @@ export function DirectionalFlowChart({
 
 interface SeasonalityChartProps {
   seasonality: MonthlySeasonalityPoint[];
+  hemisphere?: "north" | "south";
 }
 
-export function SeasonalityChart({ seasonality }: SeasonalityChartProps) {
+export function SeasonalityChart({
+  seasonality,
+  hemisphere = "north",
+}: SeasonalityChartProps) {
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
 
   const validMonths = useMemo(
@@ -1637,11 +1680,18 @@ export function SeasonalityChart({ seasonality }: SeasonalityChartProps) {
             );
           })}
         </div>
-        <div className="mt-1 grid grid-cols-12 text-center font-mono text-[8px] text-zinc-400">
+        <div className="mt-1 grid grid-cols-12 text-center font-mono text-[7.5px] text-zinc-500">
           {MONTH_SHORT_FR.map((lbl) => (
-            <span key={lbl}>{lbl[0]}</span>
+            <span key={lbl} className="truncate">
+              {lbl}
+            </span>
           ))}
         </div>
+        {hemisphere === "south" && (
+          <p className="mt-1.5 text-[10px] text-zinc-500">
+            Hémisphère Sud : été austral déc.–févr. · hiver juin–août
+          </p>
+        )}
       </div>
     </div>
   );
